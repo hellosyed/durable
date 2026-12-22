@@ -4,6 +4,13 @@
 # Fetch the author's modules from GitHub itself, not through the public proxy.
 export GOPRIVATE ?= github.com/syedshariq-a/*
 
+# testcontainers looks for Docker's socket in fewer places than Docker itself, and
+# skips the Postgres tests if it finds none. This points it at the socket in use.
+# The second path is the one inside the virtual machine that Colima and Docker
+# Desktop run containers in.
+export DOCKER_HOST ?= $(shell docker context inspect --format '{{.Endpoints.docker.Host}}' 2>/dev/null)
+export TESTCONTAINERS_DOCKER_SOCKET_OVERRIDE ?= /var/run/docker.sock
+
 
 help: ## List the targets
 	@awk -F ':.*## ' '/^[a-z]+:.*## / { printf "%-8s %s\n", $$1, $$2 }' $(MAKEFILE_LIST)
