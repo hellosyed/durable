@@ -1,0 +1,297 @@
+package agentrun_test
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"log/slog"
+	"path/filepath"
+	"reflect"
+	"slices"
+	"strings"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/syedshariq-a/harness/agent"
+	"github.com/syedshariq-a/harness/agent/core"
+	"github.com/syedshariq-a/harness/provider"
+	"github.com/syedshariq-a/harness/provider/fake"
+	"github.com/syedshariq-a/harness/retry"
+	"github.com/syedshariq-a/harness/tool"
+
+	"github.com/syedshariq-a/durable"
+	"github.com/syedshariq-a/durable/agentrun"
+	"github.com/syedshariq-a/durable/store/sqlite"
+)
+
+const prompt = "do it"
+
+var fastRetry = retry.Policy{MaxAttempts: 3, Base: time.Microsecond, Cap: time.Microsecond}
+
+func openStore(t *testing.T) *sqlite.Store {
+	t.Helper()
+	s, err := sqlite.Open(t.Context(), filepath.Join(t.TempDir(), "durable.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = s.Close() })
+	return s
+}
+
+// start registers the agent on a new engine and starts r1 and a worker.
+func start(t *testing.T, s durable.Store, d agentrun.Deps, cfg core.Config) (e *durable.Engine, stop func()) {
+	t.Helper()
+	e = durable.New(s, durable.WithLogger(slog.New(slog.DiscardHandler)))
+	durable.Register(e, "agent", agentrun.Workflow(d))
+	if err := durable.Start(t.Context(), e, "agent", "r1", agentrun.Input{Config: cfg, Prompt: prompt}); err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(t.Context())
+	done := make(chan struct{})
+	go func() { defer close(done); _ = e.Work(ctx) }()
+	stop = func() { cancel(); <-done }
+	t.Cleanup(stop)
+	return e, stop
+}
+
+func result(t *testing.T, e *durable.Engine) (*agentrun.Result, error) {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(t.Context(), 20*time.Second)
+	defer cancel()
+	res, err := durable.Result[*agentrun.Result](ctx, e, "r1")
+	if errors.Is(err, context.DeadlineExceeded) {
+		t.Fatal("the run did not end")
+	}
+	return res, err
+}
+
+func toJSON(t *testing.T, v any) string {
+	t.Helper()
+	b, err := json.MarshalIndent(v, "", " ")
+	if err != nil {
+		t.Fatal(err)
+	}
+	return string(b)
+}
+
+type none struct{}
+
+func newTools(t *testing.T) *tool.Registry {
+	t.Helper()
+	safe := tool.WithConcurrency(tool.Safe)
+	var log strings.Builder // Only touched by Exclusive tools, so -race checks that they are.
+	r, err := tool.NewRegistry(
+		tool.New("read", "", func(context.Context, none) (string, error) { return "<contents>", nil }, safe),
+		tool.New("write", "", func(context.Context, none) (string, error) {
+			log.WriteString("w")
+			time.Sleep(time.Millisecond)
+			return log.String(), nil
+		}),
+		tool.New("fail", "", func(context.Context, none) (string, error) { return "", errors.New("disk full") }, safe),
+		tool.New("panic", "", func(context.Context, none) (string, error) { panic("boom") }, safe),
+		tool.New("slow", "", func(ctx context.Context, _ none) (string, error) {
+			<-ctx.Done()
+			return "", ctx.Err()
+		}, safe, tool.WithTimeout(5*time.Millisecond)),
+		tool.New("stuck", "", func(context.Context, none) (string, error) {
+			time.Sleep(3 * time.Second)
+			return "", nil
+		}, safe, tool.WithTimeout(5*time.Millisecond)),
+		tool.New("big", "", func(context.Context, none) (string, error) { return strings.Repeat("é", 200), nil }, safe),
+		tool.New("binary", "", func(context.Context, none) (string, error) { return "a\xffb", nil }, safe),
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return r
+}
+
+func calls(names ...string) fake.Turn {
+	turn := fake.Turn{Usage: provider.Usage{Input: 100, Output: 10, CacheRead: 5}}
+	for i, name := range names {
+		turn.Parts = append(turn.Parts, provider.ToolCall{ID: fmt.Sprintf("%s%d", name, i), Name: name, Input: json.RawMessage(`{}`)})
+	}
+	return turn
+}
+
+func with(turn fake.Turn, change func(*fake.Turn)) fake.Turn {
+	change(&turn)
+	return turn
+}
+
+// The same script gives the same result, and shows the model the same requests,
+// whether it runs durably or in harness's own driver.
+func TestAgentMatchesInMemory(t *testing.T) {
+	t.Parallel()
+	const outputCap = 101 // in the middle of a character of big's output
+	flaky := with(calls("read"), func(f *fake.Turn) { f.Err, f.ErrAt = provider.ErrRetryable, 2 })
+	for _, tc := range []struct {
+		name   string
+		cfg    core.Config
+		script []fake.Turn
+		fails  bool
+	}{
+		{name: "answer only", script: []fake.Turn{fake.Say("hello")}},
+		{name: "safe and exclusive tools", script: []fake.Turn{
+			calls("write", "read", "write", "read", "write"), calls("read"), fake.Say("done"),
+		}},
+		{name: "tools that go wrong", script: []fake.Turn{
+			calls("fail", "panic", "slow", "missing", "big", "binary"), fake.Say("done"),
+		}},
+		{name: "input that is not JSON", script: []fake.Turn{
+			with(calls("read"), func(f *fake.Turn) {
+				f.Parts = []provider.Part{
+					provider.ToolCall{ID: "x", Name: "read", Input: json.RawMessage(`{"a`)},
+					provider.ToolCall{ID: "y", Name: "read", Input: json.RawMessage(`{ "unknown": "<>" }`)},
+				}
+			}), fake.Say("done"),
+		}},
+		{name: "a tool that does not stop", script: []fake.Turn{calls("stuck", "write", "read"), fake.Say("done")}},
+		{name: "a reply that is cut off", script: []fake.Turn{
+			with(calls("read"), func(f *fake.Turn) { f.Stop = provider.StopMaxTokens }), fake.Say("done"),
+		}},
+		{name: "model calls that are repeated", script: []fake.Turn{flaky, flaky, calls("read"), flaky, fake.Say("done")}},
+		{name: "retries used up", script: []fake.Turn{flaky, flaky, flaky}, fails: true},
+		{name: "a model error", script: []fake.Turn{calls("read"), {Err: errors.New("bad request")}}, fails: true},
+		{name: "turn limit", cfg: core.Config{MaxTurns: 2}, script: []fake.Turn{calls("read"), calls("read")}},
+		{name: "token limit", cfg: core.Config{MaxOutputTokens: 15}, script: []fake.Turn{calls("read"), calls("read")}},
+		{name: "tool call limit", cfg: core.Config{MaxToolCalls: 2}, script: []fake.Turn{calls("read"), calls("read", "read")}},
+		{name: "compaction", cfg: core.Config{CompactAt: 50, KeepTurns: 1}, script: []fake.Turn{
+			calls("big"), calls("read"), flaky, fake.Say("a summary"), calls("read"),
+			with(fake.Say("a summary that is cut o"), func(f *fake.Turn) { f.Stop = provider.StopMaxTokens }), fake.Say("done"),
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			tc.cfg.Model, tc.cfg.System = "m", "s"
+
+			memory := fake.New(tc.script...)
+			ran, wantErr := agent.Run(t.Context(), tc.cfg, memory, newTools(t), prompt,
+				agent.WithRetry(fastRetry), agent.WithOutputCap(outputCap))
+			if errors.Is(wantErr, agent.ErrMaxTurns) || errors.Is(wantErr, agent.ErrBudget) {
+				wantErr = nil // agentrun reports these in Reason.
+			}
+			if (wantErr != nil) != tc.fails {
+				t.Fatalf("agent.Run: %v", wantErr)
+			}
+
+			model := fake.New(tc.script...)
+			e, _ := start(t, openStore(t), agentrun.Deps{
+				Provider: model, Tools: newTools(t), Retry: fastRetry, OutputCap: outputCap,
+			}, tc.cfg)
+			got, err := result(t, e)
+			if (err != nil) != tc.fails {
+				t.Fatalf("agentrun: %v, want failure %v", err, tc.fails)
+			}
+			if !tc.fails {
+				if got, want := toJSON(t, got), toJSON(t, agentrun.Result(*ran)); got != want {
+					t.Errorf("got  %s\nwant %s", got, want)
+				}
+			}
+			if got, want := toJSON(t, model.Requests()), toJSON(t, memory.Requests()); got != want {
+				t.Errorf("requests differ\ngot  %s\nwant %s", got, want)
+			}
+		})
+	}
+}
+
+// Stopping the worker makes a running tool fail. That must not become the
+// tool's result: the next worker makes the call again. Its observer sees what
+// is already in the journal as replayed, and the rest as it happens.
+func TestShutdownDuringTool(t *testing.T) {
+	t.Parallel()
+	s := openStore(t)
+	var second atomic.Bool
+	started := make(chan struct{}, 1)
+	tools, err := tool.NewRegistry(
+		tool.New("quick", "", func(context.Context, none) (string, error) { return "ok", nil }),
+		tool.New("long", "", func(ctx context.Context, _ none) (string, error) {
+			if second.Load() {
+				return "finished", nil
+			}
+			started <- struct{}{}
+			<-ctx.Done()
+			return "", ctx.Err()
+		}),
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	first := calls("quick", "long")
+	first.Parts = append([]provider.Part{provider.Text{Text: "two things to do"}}, first.Parts...)
+
+	_, stop := start(t, s, agentrun.Deps{Provider: fake.New(first), Tools: tools}, core.Config{})
+	<-started
+	second.Store(true)
+	stop()
+
+	var seen []string
+	e, stop := start(t, s, agentrun.Deps{
+		Provider: fake.New(fake.Say("bye")), // The first reply comes from the journal.
+		Tools:    tools,
+		Observer: func(ev agentrun.Event) {
+			line := strings.TrimPrefix(reflect.TypeOf(ev.Event).String(), "agent.")
+			switch ev := ev.Event.(type) {
+			case agent.TextDelta:
+				line += " " + ev.Text
+			case agent.ToolStart:
+				line += " " + ev.Call.Name
+			case agent.ToolEnd:
+				line += " " + ev.Call.Name + "=" + ev.Result.Content
+			}
+			if ev.Replayed {
+				line = "replayed " + line
+			}
+			if ev.RunID != "r1" {
+				t.Errorf("event for run %q", ev.RunID)
+			}
+			seen = append(seen, line)
+		},
+	}, core.Config{})
+	res, err := result(t, e)
+	stop()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := res.Messages[2].Parts[1]; got != (provider.ToolResult{CallID: "long1", Content: "finished"}) {
+		t.Errorf("result of the interrupted tool: %+v", got)
+	}
+	want := []string{
+		"replayed TextDelta two things to do",
+		"replayed ToolStart quick", "replayed ToolEnd quick=ok",
+		"ToolStart long", "ToolEnd long=finished",
+		"TextDelta bye",
+	}
+	if !slices.Equal(seen, want) {
+		t.Errorf("events:\n%s\nwant:\n%s", strings.Join(seen, "\n"), strings.Join(want, "\n"))
+	}
+}
+
+// Journaled replies were given to a certain request. If the code would now send
+// another one, they don't belong to it.
+func TestChangedRequestIsNoticed(t *testing.T) {
+	t.Parallel()
+	s := openStore(t)
+	started := make(chan struct{}, 1)
+	tools := func(description string) *tool.Registry {
+		r, err := tool.NewRegistry(tool.New("wait", description, func(ctx context.Context, _ none) (string, error) {
+			started <- struct{}{}
+			<-ctx.Done()
+			return "", ctx.Err()
+		}))
+		if err != nil {
+			t.Fatal(err)
+		}
+		return r
+	}
+	_, stop := start(t, s, agentrun.Deps{Provider: fake.New(calls("wait")), Tools: tools("old")}, core.Config{})
+	<-started
+	stop()
+	e, _ := start(t, s, agentrun.Deps{Provider: fake.New(), Tools: tools("new")}, core.Config{})
+	_, err := result(t, e)
+	if nd, ok := errors.AsType[*durable.NonDeterminismError](err); !ok || nd.Seq != 1 {
+		t.Errorf("got %v, want a NonDeterminismError at seq 1", err)
+	}
+}
