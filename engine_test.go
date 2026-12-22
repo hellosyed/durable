@@ -4,8 +4,10 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"log/slog"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -520,5 +522,254 @@ func TestCodeVersionIsRecorded(t *testing.T) {
 	}
 	if r, err := s.GetRun(t.Context(), "r1"); err != nil || r.CodeVersion != "abc123" {
 		t.Errorf("got %+v, %v", r, err)
+	}
+}
+
+func TestGoSeqOrder(t *testing.T) {
+	t.Parallel()
+	s := openStore(t)
+	var finished []string
+	out, err := runOnce(t, s, func(ctx durable.Context, _ string) (string, error) {
+		// Each step waits until the journal has the one after it.
+		var futures []durable.Future[string]
+		for i, name := range []string{"a", "b", "c"} {
+			futures = append(futures, durable.Go(ctx, name, func(context.Context) (string, error) {
+				if i < 2 {
+					waitForEntries(t, s, 2-i)
+				}
+				finished = append(finished, name) // The waiting puts these in order.
+				return name, nil
+			}))
+		}
+		var out strings.Builder
+		for _, f := range futures {
+			v, err := f.Wait(ctx)
+			if err != nil {
+				return "", err
+			}
+			out.WriteString(v)
+		}
+		return out.String(), nil
+	})
+	if err != nil || out != "abc" {
+		t.Fatalf("got %q, %v", out, err)
+	}
+	if got := strings.Join(finished, ""); got != "cba" {
+		t.Fatalf("finished in order %q, so this shows nothing", got)
+	}
+	entries, err := s.Load(t.Context(), "r1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for i, want := range []string{"a", "b", "c"} {
+		if entries[i].Name != want || entries[i].Seq != int64(i+1) {
+			t.Errorf("entry %d is seq %d %q, want %q", i, entries[i].Seq, entries[i].Name, want)
+		}
+	}
+}
+
+// A crash in the middle of a batch leaves gaps, which only the steps they
+// belong to may fill.
+func TestGoFillsGaps(t *testing.T) {
+	t.Parallel()
+	s := openStore(t)
+	journaled(t, s, step(2, "s2", "20"), step(4, "s4", "40"))
+	var mu sync.Mutex
+	ran := map[int]int{}
+	out, err := runOnce(t, s, func(ctx durable.Context, _ string) (int, error) {
+		var futures []durable.Future[int]
+		for i := 1; i <= 4; i++ {
+			futures = append(futures, durable.Go(ctx, fmt.Sprintf("s%d", i), func(context.Context) (int, error) {
+				mu.Lock()
+				defer mu.Unlock()
+				ran[i]++
+				return i, nil
+			}))
+		}
+		sum := 0
+		for _, f := range futures {
+			v, err := f.Wait(ctx)
+			if err != nil {
+				return 0, err
+			}
+			sum += v
+		}
+		return sum, nil
+	})
+	if err != nil || out != 1+20+3+40 {
+		t.Errorf("got %d, %v", out, err)
+	}
+	if len(ran) != 2 || ran[1] != 1 || ran[3] != 1 {
+		t.Errorf("steps that ran: %v, want 1 and 3 once", ran)
+	}
+}
+
+func TestGoFailures(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name string
+		fn   func(context.Context) (int, error)
+		want string
+	}{
+		{"error", func(context.Context) (int, error) { return 0, errors.New("no stock") }, `step "s" (seq 1) failed after 1 attempt(s): no stock`},
+		{"panic", func(context.Context) (int, error) { panic("boom") }, "panic: boom"},
+		{"goexit", func(context.Context) (int, error) { runtime.Goexit(); return 0, nil }, `step "s" ended its goroutine without returning`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			_, err := runOnce(t, openStore(t), func(ctx durable.Context, _ string) (int, error) {
+				return durable.Go(ctx, "s", tc.fn, once).Wait(ctx)
+			})
+			if err == nil || !strings.Contains(err.Error(), tc.want) {
+				t.Errorf("got %v, want %q", err, tc.want)
+			}
+		})
+	}
+}
+
+// A run is not over while a step it started is still at work.
+func TestRunWaitsForItsSteps(t *testing.T) {
+	t.Parallel()
+	s := openStore(t)
+	out, err := runOnce(t, s, func(ctx durable.Context, _ string) (string, error) {
+		durable.Go(ctx, "forgotten", func(context.Context) (int, error) {
+			time.Sleep(50 * time.Millisecond)
+			return 1, nil
+		})
+		return "done", nil
+	})
+	if err != nil || out != "done" {
+		t.Fatalf("got %q, %v", out, err)
+	}
+	if entries, err := s.Load(t.Context(), "r1"); err != nil || len(entries) != 1 {
+		t.Errorf("journal when the run ended: %+v, %v", entries, err)
+	}
+}
+
+// Stopping the worker in the middle of a batch keeps what is finished, and says
+// nothing about the rest, even if the workflow never waited for it.
+func TestShutdownMidBatch(t *testing.T) {
+	t.Parallel()
+	for _, waits := range []bool{true, false} {
+		t.Run(fmt.Sprintf("waits=%v", waits), func(t *testing.T) {
+			t.Parallel()
+			s := openStore(t)
+			e := newEngine(t, s)
+			durable.Register(e, "wf", func(ctx durable.Context, _ string) (int, error) {
+				durable.Go(ctx, "quick", one)
+				slow := durable.Go(ctx, "slow", func(ctx context.Context) (int, error) {
+					<-ctx.Done()
+					return 0, ctx.Err()
+				}, once)
+				if waits {
+					return slow.Wait(ctx)
+				}
+				return 0, nil
+			})
+			if err := durable.Start(t.Context(), e, "wf", "r1", "in"); err != nil {
+				t.Fatal(err)
+			}
+			stop := work(t, e)
+			waitForEntries(t, s, 1)
+			stop()
+			entries, err := s.Load(t.Context(), "r1")
+			if err != nil || len(entries) != 1 || entries[0].Name != "quick" {
+				t.Errorf("journal: %+v, %v", entries, err)
+			}
+			if r, err := s.GetRun(t.Context(), "r1"); err != nil || r.Status != store.StatusPending {
+				t.Errorf("run: %+v, %v", r, err)
+			}
+		})
+	}
+}
+
+// When one step of a batch finds that the run belongs to another worker, the
+// others are told to stop and the run is left alone.
+func TestLostLeaseMidBatch(t *testing.T) {
+	t.Parallel()
+	s := openStore(t)
+	e := newEngine(t, s, durable.WithLease(time.Millisecond))
+	claimed := make(chan *store.Run, 1)
+	var wentOn atomic.Bool
+	durable.Register(e, "wf", func(ctx durable.Context, _ string) (int, error) {
+		sibling := durable.Go(ctx, "sibling", func(ctx context.Context) (int, error) {
+			<-ctx.Done()
+			return 0, ctx.Err()
+		})
+		durable.Go(ctx, "loses", func(ctx context.Context) (int, error) {
+			time.Sleep(20 * time.Millisecond)
+			r, err := s.Claim(ctx, "other", time.Minute)
+			claimed <- r
+			return 1, err
+		}, once)
+		n, err := sibling.Wait(ctx)
+		wentOn.Store(true)
+		return n, err
+	})
+	if err := durable.Start(t.Context(), e, "wf", "r1", "in"); err != nil {
+		t.Fatal(err)
+	}
+	stop := work(t, e)
+	other := <-claimed
+	stop()
+	if other == nil {
+		t.Fatal("the other worker did not get the run")
+	}
+	if entries, err := s.Load(t.Context(), "r1"); err != nil || len(entries) != 0 {
+		t.Errorf("journal: %+v, %v; want it empty", entries, err)
+	}
+	if r, err := s.GetRun(t.Context(), "r1"); err != nil || r.Status != store.StatusRunning || r.Worker != "other" {
+		t.Errorf("run: %+v, %v; want it untouched", r, err)
+	}
+	if wentOn.Load() {
+		t.Error("the workflow went on after losing the run")
+	}
+}
+
+// brokenStore can't save the result of the step "unlucky".
+type brokenStore struct{ durable.Store }
+
+func (s brokenStore) Append(ctx context.Context, runID string, epoch int64, e store.Entry) error {
+	if e.Name == "unlucky" {
+		return errors.New("disk full")
+	}
+	return s.Store.Append(ctx, runID, epoch, e)
+}
+
+// A result that can't be saved stops the whole attempt, steps that are still
+// running included. The run keeps its lease: it isn't handed back as it would be
+// when a worker stops, or a broken store would have it tried without a pause.
+func TestAppendFailureStopsTheBatch(t *testing.T) {
+	t.Parallel()
+	s := brokenStore{openStore(t)}
+	e := newEngine(t, s)
+	told := make(chan struct{})
+	var wentOn atomic.Bool
+	durable.Register(e, "wf", func(ctx durable.Context, _ string) (int, error) {
+		sibling := durable.Go(ctx, "sibling", func(ctx context.Context) (int, error) {
+			<-ctx.Done()
+			close(told)
+			return 0, ctx.Err()
+		}, once)
+		durable.Go(ctx, "unlucky", one)
+		n, err := sibling.Wait(ctx)
+		wentOn.Store(true)
+		return n, err
+	})
+	if err := durable.Start(t.Context(), e, "wf", "r1", "in"); err != nil {
+		t.Fatal(err)
+	}
+	stop := work(t, e)
+	select {
+	case <-told: // and not because the worker was stopped
+	case <-time.After(10 * time.Second):
+		t.Error("the other step was not told to stop")
+	}
+	stop()
+	if r, err := s.GetRun(t.Context(), "r1"); err != nil || r.Status != store.StatusRunning {
+		t.Errorf("run: %+v, %v; want it running", r, err)
+	}
+	if wentOn.Load() {
+		t.Error("the workflow went on")
 	}
 }

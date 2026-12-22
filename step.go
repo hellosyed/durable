@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"time"
 
+	"github.com/syedshariq-a/durable/failpoint"
 	"github.com/syedshariq-a/durable/store"
 )
 
@@ -53,22 +54,97 @@ func WithInput(v any) StepOption {
 // If every attempt fails, Step returns a *StepError, which is journaled too.
 func Step[T any](ctx Context, name string, fn func(context.Context) (T, error), opts ...StepOption) (T, error) {
 	r := ctx.durableRun()
+	entry, cfg, replayed := r.nextStep(ctx, name, opts)
+	if !replayed {
+		r.inStep = describe(*entry)
+		err := r.runStep(ctx, entry, cfg, encoded(fn))
+		r.inStep = ""
+		if err != nil {
+			r.abort(err)
+		}
+	}
+	return outcome[T](r, entry)
+}
+
+// Future is the result of a step started by Go.
+type Future[T any] struct{ p *pendingStep }
+
+type pendingStep struct {
+	done  chan struct{} // closed when the step is over
+	entry *store.Entry  // complete once done is closed, unless the run failed
+}
+
+// Go starts a step that runs at the same time as the rest of the workflow. It is
+// otherwise like Step. The step takes its place in the journal when Go is
+// called, so the order of the calls counts and not the order they finish in.
+//
+// After a crash, the steps that finished are not run again and the others are.
+// A run does not end before all of its steps have, waited for or not.
+//
+// fn runs on another goroutine. It must not use the workflow's Context, and must
+// not share memory with the workflow except through its result.
+func Go[T any](ctx Context, name string, fn func(context.Context) (T, error), opts ...StepOption) Future[T] {
+	r := ctx.durableRun()
+	entry, cfg, replayed := r.nextStep(ctx, name, opts)
+	p := &pendingStep{done: make(chan struct{}), entry: entry}
+	if replayed {
+		close(p.done)
+		return Future[T]{p}
+	}
+	r.steps.Go(func() {
+		defer close(p.done)
+		// This stands if fn ends the goroutine, which skips the rest.
+		err := fmt.Errorf("%s ended its goroutine without returning", describe(*entry))
+		defer func() {
+			if err != nil {
+				r.fail(err)
+			}
+		}()
+		if err = r.runStep(ctx, entry, cfg, encoded(fn)); err == nil {
+			failpoint.Hit(failpoint.MidToolBatch)
+		}
+	})
+	return Future[T]{p}
+}
+
+// Wait returns the step's result once it has one, as Step would.
+func (f Future[T]) Wait(ctx Context) (T, error) {
+	r := ctx.durableRun()
+	<-f.p.done
+	r.checkFailure()
+	return outcome[T](r, f.p.entry)
+}
+
+// RunID returns the id of the run.
+func RunID(ctx Context) string { return ctx.durableRun().id }
+
+// nextStep starts a step's journaled call. It returns the journal's entry if
+// there is one, and otherwise an entry for runStep to complete.
+func (r *run) nextStep(ctx context.Context, name string, opts []StepOption) (*store.Entry, stepConfig, bool) {
 	cfg := stepConfig{retry: DefaultRetry}
 	for _, o := range opts {
 		o(&cfg)
 	}
 	inputHash := r.hashInput(name, cfg)
 	seq, entry := r.next(ctx, store.KindStep, name, inputHash)
-	if entry == nil {
-		entry = &store.Entry{Seq: seq, Kind: store.KindStep, Name: name, InputHash: inputHash}
-		r.runStep(ctx, entry, cfg, func(ctx context.Context) ([]byte, error) {
-			v, err := fn(ctx)
-			if err != nil {
-				return nil, err
-			}
-			return encode(v)
-		})
+	if entry != nil {
+		return entry, cfg, true
 	}
+	return &store.Entry{Seq: seq, Kind: store.KindStep, Name: name, InputHash: inputHash}, cfg, false
+}
+
+func encoded[T any](fn func(context.Context) (T, error)) func(context.Context) ([]byte, error) {
+	return func(ctx context.Context) ([]byte, error) {
+		v, err := fn(ctx)
+		if err != nil {
+			return nil, err
+		}
+		return encode(v)
+	}
+}
+
+// outcome returns what a finished step's entry holds.
+func outcome[T any](r *run, entry *store.Entry) (T, error) {
 	if entry.Error != "" {
 		var zero T
 		return zero, r.stepError(entry)
@@ -86,19 +162,22 @@ func Now(ctx Context) time.Time {
 			r.abort(fmt.Errorf("encode the time: %w", err))
 		}
 		entry = &store.Entry{Seq: seq, Kind: store.KindNow, Name: "now", Output: out}
-		r.save(ctx, *entry)
+		if err := r.save(ctx, *entry); err != nil {
+			r.abort(err)
+		}
 	}
 	return decode[time.Time](r, entry)
 }
 
 // runStep tries the step until it succeeds or has no attempts left, and fills in
-// and journals its entry.
+// and journals its entry. An error means the step has no outcome and the run has
+// to stop. It may be called on any goroutine.
 func (r *run) runStep(
 	ctx context.Context, entry *store.Entry, cfg stepConfig, fn func(context.Context) ([]byte, error),
-) {
+) error {
 	backoff := cfg.retry.InitialBackoff
 	for attempt := 1; ; attempt++ {
-		out, err := r.attempt(ctx, entry.Name, cfg.timeout, fn)
+		out, err := try(ctx, cfg.timeout, fn)
 		if err == nil {
 			entry.Output = out
 			break
@@ -106,7 +185,7 @@ func (r *run) runStep(
 		if ctx.Err() != nil {
 			// The worker is stopping, which may be why the attempt failed. The
 			// step has no outcome yet; the next worker runs it again.
-			r.abort(errShutdown)
+			return errShutdown
 		}
 		r.log.WarnContext(ctx, "step attempt failed", "step", entry.Name, "seq", entry.Seq, "attempt", attempt, "err", err)
 		var encoding *encodingError
@@ -115,29 +194,27 @@ func (r *run) runStep(
 			break
 		}
 		if err := sleep(ctx, backoff); err != nil {
-			r.abort(errShutdown)
+			return errShutdown
 		}
 		backoff *= 2
 		if limit := cfg.retry.MaxBackoff; limit > 0 {
 			backoff = min(backoff, limit)
 		}
 	}
-	r.save(ctx, *entry)
+	return r.save(ctx, *entry)
 }
 
-// attempt calls fn once. A panic counts as a failed attempt: if it reached the
+// try calls fn once. A panic counts as a failed attempt: if it reached the
 // workflow, the workflow could recover it and go on with no entry for the step.
-func (r *run) attempt(
-	ctx context.Context, name string, timeout time.Duration, fn func(context.Context) ([]byte, error),
+func try(
+	ctx context.Context, timeout time.Duration, fn func(context.Context) ([]byte, error),
 ) (out []byte, err error) {
 	if timeout > 0 {
 		var cancel context.CancelFunc
 		ctx, cancel = context.WithTimeout(ctx, timeout)
 		defer cancel()
 	}
-	r.inStep = describe(store.Entry{Kind: store.KindStep, Name: name})
 	defer func() {
-		r.inStep = ""
 		if p := recover(); p != nil {
 			out, err = nil, fmt.Errorf("panic: %v", p)
 		}

@@ -20,4 +20,7 @@ const (
 	BeforeAppend = "before-append"
 	// AfterAppend is after the journal has the result, before the workflow does.
 	AfterAppend = "after-append-before-return"
+	// MidToolBatch is after the journal has the result of a step started by Go,
+	// while others may still be running.
+	MidToolBatch = "mid-tool-batch"
 )
