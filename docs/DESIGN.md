@@ -4,7 +4,7 @@ How durable works, and the choices behind it. It covers what is built so far.
 
 ## The journal
 
-A run is a row in `runs`, and its journal is a list of entries in `journal` with the primary key `(run_id, seq)`. Every journaled call a workflow makes (`Step`, `Now`) takes the next seq from a counter, and then does one of two things:
+A run is a row in `runs`, and its journal is a list of entries in `journal` with the primary key `(run_id, seq)`. Every journaled call a workflow makes (`Step`, `Go`, `Now`) takes the next seq from a counter, and then does one of two things:
 
 1. **The journal has an entry at that seq.** Check that it was made by the same call, then return what it recorded.
 2. **It has none.** Do the work, append the entry, then return.
@@ -42,6 +42,16 @@ If the workflow returns while the journal still has entries it never asked for, 
 
 If an entry can't be saved, the workflow stops, because it must not act on a result that a replay would not have. The run stays `running` until its lease ends, and is then claimed and replayed. The same goes for a run whose workflow this worker doesn't have.
 
+### Parallel steps
+
+`Go` takes the seq on the workflow's goroutine, when it is called, and only then starts the step. So seqs follow the order of the calls, which is the same on every replay, and never the order in which steps finish. Results are appended as they come in. After a crash the journal can have gaps, and only the steps in the gaps run.
+
+`Goexit` ends only the goroutine that calls it, so a step started by `Go` never stops the workflow itself. It records the reason, which cancels the other steps, and the workflow stops at its next journaled call or `Wait`. The first reason wins; otherwise the steps cancelled because of it would hide it.
+
+An attempt isn't over until all its steps are, waited for or not. Otherwise a step could still be at work when the run has been handed to the next worker, or be journaled after the run completed.
+
+There is no way to ask whether a step has finished, or to wait for whichever is first. The answer could differ between a run and its replay.
+
 ### One statement does the epoch check and the write
 
 `Append` is a single `INSERT ... SELECT ... FROM runs WHERE id = ? AND epoch = ?`. No row inserted means the epoch is stale, and a primary key conflict means the seq is taken. `Claim` is a single `UPDATE ... RETURNING`. Neither has a gap for another process to get in.
@@ -52,9 +62,35 @@ If an entry can't be saved, the workflow stops, because it must not act on a res
 - `synchronous=FULL`. In WAL mode the usual `NORMAL` can lose the last commits on power loss. That is no good for a journal, whose entries stand for things that already happened. Every step pays for a sync to disk.
 - Times are integers, Unix microseconds, so comparing leases never depends on how a driver formats a timestamp.
 
+## The agent driver
+
+`agentrun` feeds journaled outcomes through harness's `core.Next`, a pure function, to rebuild the conversation. Each effect the state machine asks for is one step: `model`, `compact`, or `tool:<name>:<call id>`. Steps journal a hash of the request or call they work on, so if the rebuilt conversation differs from the original, the run fails and the mistake doesn't spread. This also means that changing a tool's description or the version of harness can fail the runs in progress.
+
+- **Tools marked Exclusive don't use `Go`.** harness promises that they never overlap with anything. The Safe calls of a turn run together with `Go`, then the Exclusive ones run one at a time with `Step`. That is harness's own order. The seqs follow it, so they can differ from the order of the calls in the reply. The model still gets the results in call order.
+- **A tool stopped by a shutdown has no result.** harness turns every tool failure into a result for the model. Here, if the tool failed and the worker is stopping, nothing is journaled and the next worker makes the call again. A tool's own timeout is still a result.
+- **Model calls have one layer of retries**, harness's. It knows which errors may go away and counts the tokens of failed attempts.
+- **A run that reaches a limit completes**, with the limit in `Result.Reason`. A failed run has no output, so its transcript would be lost.
+- **Replayed events are marked.** An observer gets the events of journaled steps with `Replayed` set, and a reply as whole texts.
+
+The rules for running a single tool are copied from harness, which doesn't export them. `TestAgentMatchesInMemory` runs the same scripts through both drivers and compares results and requests.
+
+The dependency on harness is pinned to a commit. To work on both at once, use a `go.work` file.
+
+## Testing
+
 ### Failpoints exit for real
 
 The crash tests start a real process, built with the `failpoints` tag, that calls `os.Exit(137)` at a named point. Nothing gets to clean up: no deferred functions, no closing of the database. The tests build that process themselves, so a plain `go test ./...` runs them. Without the tag a failpoint is an empty function.
+
+### The torture test
+
+Each iteration takes one agent run and kills its process again and again until the run completes, half the time with `SIGKILL` after a random delay and half the time at a random failpoint. Then it checks that:
+
+- the result is byte for byte that of harness's own driver, without crashes;
+- after each restart, no call that had a result in the journal was made again;
+- the journal's seqs have no gaps at the end.
+
+The seed fixes when to kill, but where a timer lands also depends on the machine, so a failure may take a few tries to come back.
 
 This shows what a dead process leaves behind. It doesn't test power loss, which relies on SQLite and the disk.
 

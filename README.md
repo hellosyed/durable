@@ -2,7 +2,7 @@
 
 A small durable execution engine for Go: it journals every step, so a run survives `kill -9` and resumes without redoing finished work.
 
-> **Status: early development.** The journal, replay and the SQLite store work and are tested against real crashes. The rest is [on the way](#what-works-today), and the API can still change.
+> **Status: early development.** The journal, replay, parallel steps, the agent driver and the SQLite store work and are tested against real crashes. The rest is [on the way](#what-works-today), and the API can still change.
 
 It is a library, not a server. You write a function as a sequence of steps, and durable saves each step's result to a database before your code sees it. If the process dies, the next one runs the function again, gets the finished steps from the journal, and carries on from the first unfinished one.
 
@@ -69,6 +69,43 @@ func main() {
 
 After a crash, a run waits for its worker's lease to end before another worker takes it: 30 seconds unless you set `WithLease`.
 
+## Parallel steps
+
+`durable.Go` starts a step and returns at once. `Wait` gives its result:
+
+```go
+a := durable.Go(ctx, "resize", resize)
+b := durable.Go(ctx, "transcode", transcode)
+image, err := a.Wait(ctx)
+video, err := b.Wait(ctx)
+```
+
+If the process dies when one of the two is done, only the other runs again.
+
+## Durable agents
+
+The `agentrun` package runs the agent loop of [harness](https://github.com/syedshariq-a/harness). Each model call and each tool call is a step, so a long run survives a crash without paying for its finished model calls again:
+
+```go
+durable.Register(engine, "agent", agentrun.Workflow(agentrun.Deps{
+	Provider: model, // a harness provider.Provider
+	Tools:    tools, // a harness *tool.Registry
+}))
+durable.Start(ctx, engine, "agent", "run-1", agentrun.Input{
+	Config: core.Config{Model: "my-model", MaxTurns: 20},
+	Prompt: "Summarize the open issues",
+})
+result, err := durable.Result[*agentrun.Result](ctx, engine, "run-1")
+```
+
+A model call that was in progress during a crash is made again, which costs tokens but is safe. A tool that was in progress also runs again, so **a tool with side effects has to be safe to repeat**.
+
+To see what a run has done:
+
+```bash
+go run ./cmd/durable -db runs.db runs show run-1
+```
+
 ## Rules for workflow code
 
 A replay runs your function again, so it has to make the same calls in the same order each time. Inside a step you can do anything. Outside of one:
@@ -79,19 +116,19 @@ A replay runs your function again, so it has to make the same calls in the same 
 | `math/rand`, `crypto/rand`, new UUIDs | Make the value in a step |
 | Read files, the network or the environment | Read it in a step |
 | Range over a map to decide which steps run | Sort the keys first |
-| `go` statements, `select` over channels | One step after another, until `durable.Go` arrives |
-| Call a step inside another step | Call them in sequence |
+| `go` statements, `select` over channels | `durable.Go`, then `Wait` |
+| Call a step inside another step's function | Return first, then call the next step |
 
 Results go through `encoding/json`, so a step's result type has to survive that. Changing a workflow's steps while it has unfinished runs makes those runs fail with a `NonDeterminismError`.
 
 ## What works today
 
 - [x] `Step` with retries, timeouts and input checks; `Now`; replay; non-determinism detection; SQLite store; crash tests
-- [ ] Parallel steps and a driver that runs an AI agent loop durably
+- [x] Parallel steps, the agent driver and `durable runs show`
 - [ ] Lease renewal, many workers and a Postgres store. Until then, set the lease longer than your longest run if processes share a database
 - [ ] `Sleep`, waiting for signals, approvals and cancellation
 - [ ] Snapshots, large outputs and idempotency keys for steps
-- [ ] Command line tool and benchmarks
+- [ ] More of the command line tool, and benchmarks
 
 ## Working on it
 
@@ -102,7 +139,9 @@ make setup
 make lint test
 ```
 
-The crash tests build a worker with named crash points, let it exit with status 137 at one of them, start it again, and count which steps ran. [DESIGN.md](docs/DESIGN.md) explains how the engine works and why.
+The crash tests build a worker with named crash points, let it exit with status 137 at one of them, start it again, and count which steps ran. A torture test then kills 200 agent runs at random, by `SIGKILL` and at crash points, until each one completes. It checks that each result matches an uninterrupted run and that no journaled call was made again. `make torture` does it 10,000 times.
+
+[DESIGN.md](docs/DESIGN.md) explains how the engine works and why.
 
 ## License
 
