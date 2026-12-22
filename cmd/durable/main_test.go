@@ -7,7 +7,9 @@ import (
 	"testing"
 	"time"
 
+	"github.com/syedshariq-a/durable/internal/pgtest"
 	"github.com/syedshariq-a/durable/store"
+	"github.com/syedshariq-a/durable/store/postgres"
 	"github.com/syedshariq-a/durable/store/sqlite"
 )
 
@@ -78,5 +80,24 @@ func TestBadArguments(t *testing.T) {
 	}
 	if _, err := os.Stat(missing); err == nil {
 		t.Error("a missing database was created")
+	}
+}
+
+func TestRunsShowPostgres(t *testing.T) {
+	url := pgtest.New(t)
+	s, err := postgres.Open(t.Context(), url)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = s.Close() }()
+	if err := s.CreateRun(t.Context(), store.Run{ID: "r1", Workflow: "wf", Input: []byte("1")}); err != nil {
+		t.Fatal(err)
+	}
+	var out strings.Builder
+	if err := run(t.Context(), []string{"-db", url, "runs", "show", "r1"}, &out); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(out.String(), "Status    pending") {
+		t.Errorf("got:\n%s", out.String())
 	}
 }

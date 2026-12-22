@@ -16,16 +16,17 @@ import (
 	"unicode"
 
 	"github.com/syedshariq-a/durable/store"
+	"github.com/syedshariq-a/durable/store/postgres"
 	"github.com/syedshariq-a/durable/store/sqlite"
 )
 
-const usage = `Usage: durable [-db file] runs show <run-id>
+const usage = `Usage: durable [-db file|url] runs show <run-id>
 
 Commands:
   runs show   print a run and each entry of its journal
 
 Flags:
-  -db file    SQLite database (default "durable.db")
+  -db file|url    SQLite file or postgres:// URL (default "durable.db")
 `
 
 func main() {
@@ -51,16 +52,28 @@ func run(ctx context.Context, args []string, out io.Writer) error {
 	if args = flags.Args(); len(args) != 3 || args[0] != "runs" || args[1] != "show" {
 		return errors.New("want: runs show <run-id> (see durable -h)")
 	}
-	// Opening a database creates it, which is no help for a misspelled name.
-	if _, err := os.Stat(*db); err != nil {
-		return err
-	}
-	s, err := sqlite.Open(ctx, *db)
+	s, err := open(ctx, *db)
 	if err != nil {
 		return err
 	}
 	defer func() { _ = s.Close() }()
 	return show(ctx, s, args[2], out)
+}
+
+type closingStore interface {
+	store.Store
+	io.Closer
+}
+
+func open(ctx context.Context, db string) (closingStore, error) {
+	if strings.HasPrefix(db, "postgres://") || strings.HasPrefix(db, "postgresql://") {
+		return postgres.Open(ctx, db)
+	}
+	// Opening a file creates it, which is no help for a misspelled name.
+	if _, err := os.Stat(db); err != nil {
+		return nil, err
+	}
+	return sqlite.Open(ctx, db)
 }
 
 func show(ctx context.Context, s store.Store, runID string, out io.Writer) error {
