@@ -40,7 +40,7 @@ If the workflow returns while the journal still has entries it never asked for, 
 
 ### What happens when the store fails
 
-If an entry can't be saved, the workflow stops, because it must not act on a result that a replay would not have. The run stays `running` until its lease ends, and is then claimed and replayed. The same goes for a run whose workflow this worker doesn't have.
+If an entry can't be saved, the workflow stops, because it must not act on a result that a replay would not have. The run stays `running` until its lease ends, and is then claimed and replayed.
 
 ### Parallel steps
 
@@ -52,9 +52,30 @@ An attempt isn't over until all its steps are, waited for or not. Otherwise a st
 
 There is no way to ask whether a step has finished, or to wait for whichever is first. The answer could differ between a run and its replay.
 
+### Leases and epochs
+
+A lease says who should work on a run, and the epoch says who may write to it. The lease is only a matter of time: a paused process doesn't know that its lease has run out. So nothing depends on it for correctness. Every claim raises the epoch, every write checks it, and a worker that wakes up too late finds that all its writes fail.
+
+A worker renews its lease every third of its length, from the claim until the outcome is ready to be saved, which includes the time it takes a step to return when the worker is stopping. It stops the workflow and cancels its steps at once if:
+
+- a renewal says that another worker has the run, or
+- it could not renew the lease before it ran out, say because the database is away. Another worker may have the run by then, and going on would only do work twice.
+
+Leases in Postgres are timed by the clock of the database, so the clocks of the workers don't matter. SQLite uses the clock of the machine, which all its workers share.
+
+### Which runs a worker takes
+
+`Claim` gets the worker's workflows and code versions, and passes over what doesn't fit. If a worker claimed a run and then found that it can't do it, the run would be held up for a whole lease, again and again.
+
+A run that nobody has begun fits any version, and belongs to the version that claims it first. Otherwise a run started just before a deploy would wait for a worker that is gone.
+
 ### One statement does the epoch check and the write
 
 `Append` is a single `INSERT ... SELECT ... FROM runs WHERE id = ? AND epoch = ?`. No row inserted means the epoch is stale, and a primary key conflict means the seq is taken. `Claim` is a single `UPDATE ... RETURNING`. Neither has a gap for another process to get in.
+
+In SQLite that is all, because it has one writer at a time. In Postgres, a claim could commit after an append has read the epoch and before its row is there, and the new worker would load a journal that then grows. So `Append` reads the run `FOR SHARE`. Appends of one worker can share that lock, but no claim can be made while one holds it, and an append that had to wait for a claim checks the epoch again. The conformance suite has a test for this race, and it fails without the lock.
+
+`Claim` in Postgres uses `FOR UPDATE SKIP LOCKED`, so workers that claim at the same time get different runs and don't wait for each other.
 
 ### SQLite settings
 
@@ -78,6 +99,10 @@ The dependency on harness is pinned to a commit. To work on both at once, use a 
 
 ## Testing
 
+### One suite for every store
+
+`store/conformance` has the tests for what the engine expects of a store. SQLite and Postgres both pass it, and a store written elsewhere can run it too. The Postgres tests start a container and are skipped without Docker, except in CI, where a missing database is a failure.
+
 ### Failpoints exit for real
 
 The crash tests start a real process, built with the `failpoints` tag, that calls `os.Exit(137)` at a named point. Nothing gets to clean up: no deferred functions, no closing of the database. The tests build that process themselves, so a plain `go test ./...` runs them. Without the tag a failpoint is an empty function.
@@ -96,9 +121,8 @@ This shows what a dead process leaves behind. It doesn't test power loss, which 
 
 ## Limits for now
 
-- **Leases are not renewed.** A run that takes longer than its lease can be claimed by another worker. The epoch keeps the journal right, but steps may run twice.
-- **A worker does one run at a time.**
-- **`code_version` is recorded but not checked.** Journal mismatches are still caught.
+- **Workers poll** for runs every 50 ms when they have nothing to do. In SQLite each poll takes the write lock for a moment.
+- **A step that ignores its context can't be stopped.** Go has no way to end a goroutine from outside.
 - **Attempts are counted in memory.** A crash during a step's retries starts the count again.
 - **Large outputs are stored in the journal row.** The `blobs` table is there but the engine doesn't use it yet.
 - **Go 1.26 is the minimum**, because the SQLite driver needs it.

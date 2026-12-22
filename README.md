@@ -2,7 +2,7 @@
 
 A small durable execution engine for Go: it journals every step, so a run survives `kill -9` and resumes without redoing finished work.
 
-> **Status: early development.** The journal, replay, parallel steps, the agent driver and the SQLite store work and are tested against real crashes. The rest is [on the way](#what-works-today), and the API can still change.
+> **Status: early development.** The journal, replay, parallel steps, the agent driver, many workers, and the SQLite and Postgres stores work and are tested against real crashes. The rest is [on the way](#what-works-today), and the API can still change.
 
 It is a library, not a server. You write a function as a sequence of steps, and durable saves each step's result to a database before your code sees it. If the process dies, the next one runs the function again, gets the finished steps from the journal, and carries on from the first unfinished one.
 
@@ -67,7 +67,17 @@ func main() {
 }
 ```
 
-After a crash, a run waits for its worker's lease to end before another worker takes it: 30 seconds unless you set `WithLease`.
+## Many workers
+
+Workers that share a database share the work. `Work` does one run at a time, so call it from as many goroutines and processes as you like. SQLite works for processes on one machine. For several machines, use Postgres:
+
+```go
+store, err := postgres.Open(ctx, "postgres://user:password@host/database")
+```
+
+- **Crashed workers.** A worker holds a run under a lease and renews it while it is alive. If it dies, another worker takes the run over once the lease ends: 30 seconds unless you set `WithLease`.
+- **Paused workers.** A worker that lost its lease is told to stop its steps, and can't write to the run any more. A step that ignores its context keeps going, though, so for a while two workers can be in the same step.
+- **New code.** Set `WithCodeVersion` to, say, the git SHA. A run then stays with the version that began it, and workers with other code leave it alone. If the new code makes the same calls, add `WithCompatibleVersions` with the old version, and new workers finish the old runs. Without either, runs that began under a version no worker has any more just wait.
 
 ## Parallel steps
 
@@ -103,7 +113,7 @@ A model call that was in progress during a crash is made again, which costs toke
 To see what a run has done:
 
 ```bash
-go run ./cmd/durable -db runs.db runs show run-1
+go run ./cmd/durable -db runs.db runs show run-1   # or -db postgres://...
 ```
 
 ## Rules for workflow code
@@ -125,14 +135,14 @@ Results go through `encoding/json`, so a step's result type has to survive that.
 
 - [x] `Step` with retries, timeouts and input checks; `Now`; replay; non-determinism detection; SQLite store; crash tests
 - [x] Parallel steps, the agent driver and `durable runs show`
-- [ ] Lease renewal, many workers and a Postgres store. Until then, set the lease longer than your longest run if processes share a database
+- [x] Many workers with leases, code versions, and a Postgres store
 - [ ] `Sleep`, waiting for signals, approvals and cancellation
 - [ ] Snapshots, large outputs and idempotency keys for steps
 - [ ] More of the command line tool, and benchmarks
 
 ## Working on it
 
-You need [Go](https://go.dev/) 1.26 or newer, [golangci-lint](https://golangci-lint.run/) 2 and [pre-commit](https://pre-commit.com/).
+You need [Go](https://go.dev/) 1.26 or newer, [golangci-lint](https://golangci-lint.run/) 2 and [pre-commit](https://pre-commit.com/). The Postgres tests need Docker, and are skipped without it.
 
 ```bash
 make setup
