@@ -103,7 +103,7 @@ func (v victim) journal(ctx context.Context) (calls []string, entries []store.En
 func TestMidBatchCrash(t *testing.T) {
 	t.Parallel()
 	v := newVictim(t.TempDir())
-	exit, err := v.run(t.Context(), failpoint.MidToolBatch+":4", 0, "-hold") // Two calls in the first turn, two in the second.
+	exit, err := v.run(t.Context(), failpoint.MidToolBatch+":4", 0, "-hold", "-lease=1s") // Two calls in the first turn, two in the second.
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -115,7 +115,7 @@ func TestMidBatchCrash(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	exit, err = v.run(t.Context(), "", 0)
+	exit, err = v.run(t.Context(), "", 0, "-lease=1s")
 	if err != nil || exit.Code != 0 {
 		t.Fatalf("exit code %d, %v\n%s", exit.Code, err, exit.Stderr)
 	}

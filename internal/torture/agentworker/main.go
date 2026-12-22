@@ -20,14 +20,15 @@ func main() {
 	db := flag.String("db", "", "database file")
 	calls := flag.String("calls", "", "file that gets a line per model or tool call")
 	hold := flag.Bool("hold", false, "let some tools of the second turn never return")
+	lease := flag.Duration("lease", 50*time.Millisecond, "a short one lets the next process claim the run soon after a crash")
 	flag.Parse()
-	if err := work(*db, *calls, *hold); err != nil {
+	if err := work(*db, *calls, *hold, *lease); err != nil {
 		fmt.Fprintln(os.Stderr, "agentworker:", err)
 		os.Exit(1)
 	}
 }
 
-func work(db, calls string, hold bool) error {
+func work(db, calls string, hold bool, lease time.Duration) error {
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
 	s, err := sqlite.Open(ctx, db)
@@ -41,8 +42,7 @@ func work(db, calls string, hold bool) error {
 		return err
 	}
 
-	// A short lease lets the next process claim the run soon after a crash.
-	e := durable.New(s, durable.WithLease(50*time.Millisecond))
+	e := durable.New(s, durable.WithLease(lease))
 	durable.Register(e, "agent", agentrun.Workflow(agentrun.Deps{Provider: torture.Model{Record: record}, Tools: tools}))
 	if err := durable.Start(ctx, e, "agent", "r1", agentrun.Input{Config: torture.Config, Prompt: torture.Prompt}); err != nil {
 		return err
