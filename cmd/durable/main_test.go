@@ -22,7 +22,7 @@ func TestRunsShow(t *testing.T) {
 	if err := s.CreateRun(ctx, store.Run{ID: "r1", Workflow: "agent", Input: []byte(`{"a":1}`)}); err != nil {
 		t.Fatal(err)
 	}
-	r, err := s.Claim(ctx, "w", time.Minute)
+	r, err := s.Claim(ctx, store.Claimant{Worker: "w", Workflows: []string{"agent"}}, time.Minute)
 	if err != nil {
 		t.Fatal(err)
 	}

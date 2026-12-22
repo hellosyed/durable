@@ -9,6 +9,7 @@ import (
 	"runtime"
 	"runtime/debug"
 	"sync"
+	"time"
 
 	"github.com/syedshariq-a/durable/failpoint"
 	"github.com/syedshariq-a/durable/store"
@@ -17,8 +18,10 @@ import (
 var (
 	// errShutdown means the worker's context ended before the run did.
 	errShutdown = errors.New("worker is stopping")
-	// errJournal means an entry could not be saved.
-	errJournal = errors.New("journal write failed")
+	// errJournal means the journal could not be read or added to.
+	errJournal = errors.New("journal not available")
+	// errLease means the worker no longer holds the run, or can't be sure to.
+	errLease = errors.New("lease lost")
 )
 
 // Context is what a workflow gets and passes to Step and the other journaled
@@ -51,28 +54,68 @@ type run struct {
 
 	steps sync.WaitGroup // steps started by Go
 
-	mu     sync.Mutex
-	failed error              // why this attempt has to stop, if it has to
 	cancel context.CancelFunc // ends the context of the workflow and its steps
+
+	mu     sync.Mutex
+	failed error // why this attempt has to stop, if it has to
 }
 
-func newRun(e *Engine, claimed *store.Run, entries []store.Entry, log *slog.Logger) *run {
-	r := &run{
-		engine: e, log: log, id: claimed.ID, epoch: claimed.Epoch, input: claimed.Input,
-		journal: make(map[int64]store.Entry, len(entries)),
+// newRun returns the run and the context for its workflow.
+func newRun(ctx context.Context, e *Engine, claimed *store.Run, log *slog.Logger) (*run, context.Context) {
+	ctx, cancel := context.WithCancel(ctx)
+	return &run{
+		engine: e, log: log, id: claimed.ID, epoch: claimed.Epoch, input: claimed.Input, cancel: cancel,
+	}, ctx
+}
+
+// load reads the journal.
+func (r *run) load(ctx context.Context) error {
+	entries, err := r.engine.store.Load(ctx, r.id)
+	if err != nil {
+		return err
 	}
+	r.journal = make(map[int64]store.Entry, len(entries))
 	for _, entry := range entries {
 		r.journal[entry.Seq] = entry
 	}
-	return r
+	return nil
 }
 
-// execute calls the workflow on its own goroutine, so that abort can end it.
-func (r *run) execute(worker context.Context, wf erased) (out []byte, err error) {
-	ctx, cancel := context.WithCancel(worker)
-	defer cancel()
-	r.cancel = cancel
+// keepLease renews the lease until ctx ends. When it finds that another worker
+// has the run, it stops the workflow and its steps. It does the same when it
+// could not renew the lease before it ran out, since any worker can have the run
+// by then.
+func (r *run) keepLease(ctx context.Context, claimed time.Time) {
+	lease := r.engine.lease
+	tick := time.NewTicker(max(lease/3, time.Millisecond))
+	defer tick.Stop()
+	for renewed := claimed; ; {
+		select {
+		case <-ctx.Done():
+			return
+		case <-tick.C:
+		}
+		start := time.Now()
+		hctx, cancel := context.WithDeadline(ctx, renewed.Add(lease))
+		err := r.engine.store.Heartbeat(hctx, r.id, r.epoch, lease)
+		cancel()
+		switch {
+		case ctx.Err() != nil:
+			return
+		case err == nil:
+			renewed = start
+			continue
+		case errors.Is(err, store.ErrStaleEpoch) || time.Since(renewed) >= lease:
+			r.fail(fmt.Errorf("%w: %w", errLease, err))
+			return
+		}
+		r.log.WarnContext(ctx, "could not renew the lease, will retry", "err", err)
+	}
+}
 
+// execute calls the workflow on its own goroutine, so that abort can end it. ctx
+// is the one from newRun, and worker the one it came from.
+func (r *run) execute(ctx, worker context.Context, wf erased) (out []byte, err error) {
 	done := make(chan struct{})
 	go func() {
 		defer close(done)

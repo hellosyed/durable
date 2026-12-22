@@ -82,7 +82,7 @@ func journaled(t *testing.T, s durable.Store, entries ...store.Entry) {
 	if err := s.CreateRun(ctx, store.Run{ID: "r1", Workflow: "wf", Input: []byte(`"in"`)}); err != nil {
 		t.Fatal(err)
 	}
-	r, err := s.Claim(ctx, "earlier", time.Minute)
+	r, err := s.Claim(ctx, claimant("earlier"), time.Minute)
 	if err != nil || r == nil {
 		t.Fatalf("claim: %v, %v", r, err)
 	}
@@ -94,6 +94,10 @@ func journaled(t *testing.T, s durable.Store, entries ...store.Entry) {
 	if err := s.SetStatus(ctx, r.ID, r.Epoch, store.StatusPending, nil, ""); err != nil {
 		t.Fatal(err)
 	}
+}
+
+func claimant(worker string) store.Claimant {
+	return store.Claimant{Worker: worker, Workflows: []string{"wf"}}
 }
 
 func step(seq int64, name, output string) store.Entry {
@@ -132,7 +136,7 @@ func TestStartIdempotent(t *testing.T) {
 		t.Fatal(err)
 	}
 	stop()
-	if r, err := s.Claim(t.Context(), "w", time.Minute); err != nil || r != nil {
+	if r, err := s.Claim(t.Context(), claimant("w"), time.Minute); err != nil || r != nil {
 		t.Errorf("there is still a run to claim: %+v, %v", r, err)
 	}
 	if out, err := result[string](t, e); err != nil || out != "first" {
@@ -476,14 +480,14 @@ func TestRunFailures(t *testing.T) {
 // worker's result is thrown away and it changes nothing.
 func TestLostLeaseWritesNothing(t *testing.T) {
 	t.Parallel()
-	s := openStore(t)
-	e := newEngine(t, s, durable.WithLease(time.Millisecond))
+	s := pausedStore{openStore(t)}
+	e := newEngine(t, s, durable.WithLease(10*time.Millisecond))
 	var wentOn atomic.Bool
 	claimed := make(chan *store.Run, 1)
 	durable.Register(e, "wf", func(ctx durable.Context, _ string) (int, error) {
 		n, err := durable.Step(ctx, "one", func(ctx context.Context) (int, error) {
 			time.Sleep(20 * time.Millisecond)
-			r, err := s.Claim(ctx, "other", time.Minute)
+			r, err := s.Claim(ctx, claimant("other"), time.Minute)
 			claimed <- r
 			return 1, err
 		}, once)
@@ -687,8 +691,8 @@ func TestShutdownMidBatch(t *testing.T) {
 // others are told to stop and the run is left alone.
 func TestLostLeaseMidBatch(t *testing.T) {
 	t.Parallel()
-	s := openStore(t)
-	e := newEngine(t, s, durable.WithLease(time.Millisecond))
+	s := pausedStore{openStore(t)}
+	e := newEngine(t, s, durable.WithLease(10*time.Millisecond))
 	claimed := make(chan *store.Run, 1)
 	var wentOn atomic.Bool
 	durable.Register(e, "wf", func(ctx durable.Context, _ string) (int, error) {
@@ -698,7 +702,7 @@ func TestLostLeaseMidBatch(t *testing.T) {
 		})
 		durable.Go(ctx, "loses", func(ctx context.Context) (int, error) {
 			time.Sleep(20 * time.Millisecond)
-			r, err := s.Claim(ctx, "other", time.Minute)
+			r, err := s.Claim(ctx, claimant("other"), time.Minute)
 			claimed <- r
 			return 1, err
 		}, once)
@@ -773,3 +777,9 @@ func TestAppendFailureStopsTheBatch(t *testing.T) {
 		t.Error("the workflow went on")
 	}
 }
+
+// pausedStore renews no leases but says it did, which is how it looks to a
+// worker whose process was paused and that has not noticed yet.
+type pausedStore struct{ durable.Store }
+
+func (pausedStore) Heartbeat(context.Context, string, int64, time.Duration) error { return nil }

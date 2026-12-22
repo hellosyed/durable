@@ -41,9 +41,8 @@ func work(db, calls string, hold bool) error {
 		return err
 	}
 
-	// The test never runs two workers at once, so the lease can be so short that
-	// the next one doesn't have to wait for it.
-	e := durable.New(s, durable.WithLease(time.Millisecond))
+	// A short lease lets the next process claim the run soon after a crash.
+	e := durable.New(s, durable.WithLease(50*time.Millisecond))
 	durable.Register(e, "agent", agentrun.Workflow(agentrun.Deps{Provider: torture.Model{Record: record}, Tools: tools}))
 	if err := durable.Start(ctx, e, "agent", "r1", agentrun.Input{Config: torture.Config, Prompt: torture.Prompt}); err != nil {
 		return err

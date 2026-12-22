@@ -60,7 +60,7 @@ type Run struct {
 	Epoch       int64
 	LeaseUntil  time.Time // zero when no worker holds the run
 	WakeAt      time.Time // zero when no timer is set
-	CodeVersion string
+	CodeVersion string    // of the worker that first claimed the run, or of its creator until then
 	CreatedAt   time.Time
 	UpdatedAt   time.Time
 }
@@ -78,6 +78,14 @@ type Entry struct {
 	CompletedAt time.Time
 }
 
+// Claimant is a worker that asks for a run, and what it can work on.
+type Claimant struct {
+	Worker    string
+	Workflows []string // the workflows it has
+	Version   string   // the version of its code
+	Accepts   []string // other versions whose runs it can continue
+}
+
 // Store saves runs and their journals. Each method is atomic, and has reached
 // stable storage by the time it returns without an error.
 type Store interface {
@@ -85,9 +93,13 @@ type Store interface {
 	CreateRun(ctx context.Context, r Run) error
 	// GetRun returns the run, or ErrRunNotFound.
 	GetRun(ctx context.Context, runID string) (*Run, error)
-	// Claim gives one runnable run to the worker, with a new epoch. It returns
-	// nil if there is nothing to do.
-	Claim(ctx context.Context, worker string, lease time.Duration) (*Run, error)
+	// Claim gives one run to the worker, with a new epoch. The run is pending, or
+	// running under a lease that has expired. It returns nil if there is none.
+	//
+	// The worker must have the run's workflow. A run that has been claimed before
+	// also needs a code version the worker takes. One that has not can go to any
+	// version, and is that version's from then on.
+	Claim(ctx context.Context, c Claimant, lease time.Duration) (*Run, error)
 	// Heartbeat extends the lease, or returns ErrStaleEpoch.
 	Heartbeat(ctx context.Context, runID string, epoch int64, lease time.Duration) error
 	// Append adds an entry to the journal. It returns ErrStaleEpoch if the

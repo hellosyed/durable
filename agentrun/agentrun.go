@@ -185,7 +185,7 @@ func (w *worker) runTools(ctx durable.Context, calls []provider.ToolCall) ([]pro
 	results := make([]provider.ToolResult, len(calls))
 	step := func(call provider.ToolCall) (string, func(context.Context) (provider.ToolResult, error), *bool) {
 		replayed := true
-		return "tool:" + call.Name + ":" + call.ID, func(ctx context.Context) (provider.ToolResult, error) {
+		return stepName(call), func(ctx context.Context) (provider.ToolResult, error) {
 			replayed = false
 			return w.tools.call(ctx, call)
 		}, &replayed
@@ -226,6 +226,13 @@ func (w *worker) runTools(ctx durable.Context, calls []provider.ToolCall) ([]pro
 		finish(i, result, *replayed)
 	}
 	return results, nil
+}
+
+// stepName names the step of a tool call. The name and id come from the model, so
+// they can hold characters that a step's name can't.
+func stepName(call provider.ToolCall) string {
+	name := strings.ToValidUTF8("tool:"+call.Name+":"+call.ID, "\uFFFD")
+	return strings.ReplaceAll(name, "\x00", "\uFFFD")
 }
 
 // stream makes a model call, repeating it while that may help. It also returns

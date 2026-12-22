@@ -6,7 +6,9 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"strings"
 	"time"
+	"unicode/utf8"
 
 	"github.com/syedshariq-a/durable/failpoint"
 	"github.com/syedshariq-a/durable/store"
@@ -124,6 +126,9 @@ func (r *run) nextStep(ctx context.Context, name string, opts []StepOption) (*st
 	cfg := stepConfig{retry: DefaultRetry}
 	for _, o := range opts {
 		o(&cfg)
+	}
+	if !utf8.ValidString(name) || strings.ContainsRune(name, 0) {
+		r.abort(fmt.Errorf("step name %q is not valid text, which not every store can save", name))
 	}
 	inputHash := r.hashInput(name, cfg)
 	seq, entry := r.next(ctx, store.KindStep, name, inputHash)

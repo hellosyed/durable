@@ -7,7 +7,9 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"maps"
 	"os"
+	"slices"
 	"sync"
 	"time"
 
@@ -49,6 +51,7 @@ type Engine struct {
 	clock       Clock
 	log         *slog.Logger
 	codeVersion string
+	accepts     []string
 
 	mu        sync.RWMutex
 	workflows map[string]erased
@@ -62,10 +65,8 @@ type Option func(*Engine)
 func WithWorkerID(id string) Option { return func(e *Engine) { e.workerID = id } }
 
 // WithLease sets how long a claim on a run lasts, and so how long the runs of a
-// crashed worker wait before they are picked up again. The default is 30s.
-//
-// The lease is not renewed yet, so set it longer than the longest run when
-// several processes share a store.
+// crashed worker wait before they are picked up again. The default is 30s. A
+// worker renews its lease three times in that time for as long as it is alive.
 func WithLease(d time.Duration) Option { return func(e *Engine) { e.lease = d } }
 
 // WithClock sets the clock behind Now and the journal's timestamps. Leases are
@@ -75,9 +76,17 @@ func WithClock(c Clock) Option { return func(e *Engine) { e.clock = c } }
 // WithLogger sets the logger. The default is slog.Default.
 func WithLogger(l *slog.Logger) Option { return func(e *Engine) { e.log = l } }
 
-// WithCodeVersion sets the version, for example a git SHA, that is recorded on
-// the runs this engine starts.
+// WithCodeVersion sets the version of the workflow code, for example a git SHA.
+// A run belongs to the version of the worker that first claims it, and workers
+// with another version leave it alone. Without this option, all workers have the
+// same, empty version.
 func WithCodeVersion(v string) Option { return func(e *Engine) { e.codeVersion = v } }
+
+// WithCompatibleVersions names other code versions whose unfinished runs this
+// engine can continue, because its workflows make the same calls.
+func WithCompatibleVersions(v ...string) Option {
+	return func(e *Engine) { e.accepts = append(e.accepts, v...) }
+}
 
 // New returns an engine that keeps its runs in the store.
 func New(s Store, opts ...Option) *Engine {
@@ -125,6 +134,16 @@ func Register[In, Out any](e *Engine, name string, wf Workflow[In, Out]) {
 		}
 		return b, nil
 	}
+}
+
+// claim asks the store for a run that this engine can work on.
+func (e *Engine) claim(ctx context.Context) (*store.Run, error) {
+	e.mu.RLock()
+	names := slices.Collect(maps.Keys(e.workflows))
+	e.mu.RUnlock()
+	return e.store.Claim(ctx, store.Claimant{
+		Worker: e.workerID, Workflows: names, Version: e.codeVersion, Accepts: e.accepts,
+	}, e.lease)
 }
 
 func (e *Engine) workflow(name string) (erased, bool) {
@@ -175,11 +194,16 @@ func Result[Out any](ctx context.Context, e *Engine, runID string) (Out, error) 
 }
 
 // Work claims runs and executes them, one at a time, until ctx ends. Then it
-// waits for the step in progress to return, hands the run back for another
-// worker to continue, and returns nil.
+// waits for the steps in progress to return, hands the run back for another
+// worker to continue, and returns nil. To work on several runs at a time, call it
+// from several goroutines.
+//
+// It only takes runs of workflows that are registered. Those of a crashed worker
+// are among them, once the lease has run out.
 func (e *Engine) Work(ctx context.Context) error {
 	for ctx.Err() == nil {
-		r, err := e.store.Claim(ctx, e.workerID, e.lease)
+		asked := time.Now() // The lease begins no earlier than this.
+		r, err := e.claim(ctx)
 		if err != nil && ctx.Err() == nil {
 			e.log.ErrorContext(ctx, "claim failed, will retry", "worker", e.workerID, "err", err)
 		}
@@ -188,7 +212,7 @@ func (e *Engine) Work(ctx context.Context) error {
 			continue
 		}
 		failpoint.Hit(failpoint.AfterClaim)
-		e.execute(ctx, r)
+		e.execute(ctx, r, asked)
 	}
 	return nil
 }
@@ -196,21 +220,35 @@ func (e *Engine) Work(ctx context.Context) error {
 // execute runs a claimed run as far as it will go and saves how it ended. When
 // it can't save that, it leaves the run alone: the lease runs out, and the next
 // claim replays the journal.
-func (e *Engine) execute(ctx context.Context, claimed *store.Run) {
+func (e *Engine) execute(ctx context.Context, claimed *store.Run, claimedAt time.Time) {
 	log := e.log.With("run", claimed.ID, "workflow", claimed.Workflow, "epoch", claimed.Epoch)
 	wf, ok := e.workflow(claimed.Workflow)
 	if !ok {
-		log.ErrorContext(ctx, "this worker does not have the workflow; leaving the run until its lease ends")
+		log.ErrorContext(ctx, "the store gave this worker a workflow it does not have; leaving the run until its lease ends")
 		return
 	}
-	entries, err := e.store.Load(ctx, claimed.ID)
-	if err != nil {
-		log.ErrorContext(ctx, "load failed; leaving the run until its lease ends", "err", err)
-		return
-	}
+	r, rctx := newRun(ctx, e, claimed, log)
+	defer r.cancel()
 
-	r := newRun(e, claimed, entries, log)
-	out, err := r.execute(ctx, wf)
+	// The lease is kept while the worker is stopping too, for as long as a step
+	// takes to return.
+	var keeper sync.WaitGroup
+	kctx, stopKeeper := context.WithCancel(context.WithoutCancel(ctx))
+	keeper.Go(func() { r.keepLease(kctx, claimedAt) })
+	release := func() { stopKeeper(); keeper.Wait() }
+	defer release()
+
+	var out []byte
+	err := r.load(rctx)
+	switch {
+	case err == nil:
+		out, err = r.execute(rctx, ctx, wf)
+	case ctx.Err() != nil:
+		err = errShutdown
+	default:
+		err = fmt.Errorf("%w: %w", errJournal, err)
+	}
+	release() // Once the outcome is saved there is no lease to renew.
 
 	// The worker's ctx may have ended by now, but the outcome still counts.
 	sctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), saveTimeout)
@@ -221,7 +259,7 @@ func (e *Engine) execute(ctx context.Context, claimed *store.Run) {
 	case errors.Is(err, errShutdown):
 		log.InfoContext(sctx, "worker is stopping; handing the run back")
 		err = e.store.SetStatus(sctx, r.id, r.epoch, store.StatusPending, nil, "")
-	case errors.Is(err, errJournal):
+	case errors.Is(err, errJournal), errors.Is(err, errLease):
 		// The store failed or another worker has the run, so there is nothing
 		// this worker can save. Logged below.
 	default:

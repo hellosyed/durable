@@ -7,6 +7,7 @@ import (
 	"crypto/sha256"
 	"database/sql"
 	_ "embed"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"net/url"
@@ -157,21 +158,31 @@ func (s *Store) GetRun(ctx context.Context, runID string) (*store.Run, error) {
 	return r, nil
 }
 
-// Claim implements store.Store. It takes the oldest run that is pending, or
-// that is running under a lease that has expired.
-func (s *Store) Claim(ctx context.Context, worker string, lease time.Duration) (*store.Run, error) {
+// Claim implements store.Store. It takes the oldest run that will do.
+func (s *Store) Claim(ctx context.Context, c store.Claimant, lease time.Duration) (*store.Run, error) {
+	workflows, err := json.Marshal(append([]string{}, c.Workflows...))
+	if err != nil {
+		return nil, fmt.Errorf("sqlite: claim: %w", err)
+	}
+	versions, err := json.Marshal(append([]string{c.Version}, c.Accepts...))
+	if err != nil {
+		return nil, fmt.Errorf("sqlite: claim: %w", err)
+	}
 	now := s.now()
 	r, err := scanRun(s.db.QueryRowContext(ctx, `
 		UPDATE runs
-		SET status = 'running', worker = ?, epoch = epoch + 1, lease_until = ?, updated_at = ?
+		SET status = 'running', worker = ?1, epoch = epoch + 1, lease_until = ?2, updated_at = ?3,
+			code_version = CASE WHEN epoch = 0 THEN ?4 ELSE code_version END
 		WHERE id = (
 			SELECT id FROM runs
-			WHERE status IN ('pending', 'running') AND (status = 'pending' OR lease_until <= ?)
+			WHERE status IN ('pending', 'running') AND (status = 'pending' OR lease_until <= ?3)
+				AND workflow IN (SELECT value FROM json_each(?5))
+				AND (epoch = 0 OR code_version IN (SELECT value FROM json_each(?6)))
 			ORDER BY created_at, id
 			LIMIT 1
 		)
 		RETURNING `+runColumns,
-		worker, now.Add(lease).UnixMicro(), now.UnixMicro(), now.UnixMicro()))
+		c.Worker, now.Add(lease).UnixMicro(), now.UnixMicro(), c.Version, string(workflows), string(versions)))
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, nil //nolint:nilnil // The interface defines nil as "nothing to do".
 	}
