@@ -3,6 +3,7 @@ package sqlite_test
 import (
 	"bytes"
 	"context"
+	"database/sql"
 	"errors"
 	"path/filepath"
 	"sync"
@@ -250,5 +251,26 @@ func TestSignalsAndBlobs(t *testing.T) {
 	}
 	if _, err := s.GetBlob(ctx, []byte("missing")); err == nil {
 		t.Error("no error for a missing blob")
+	}
+}
+
+func TestOpenLeavesOtherDatabasesAlone(t *testing.T) {
+	t.Parallel()
+	path := filepath.Join(t.TempDir(), "other.db")
+	db, err := sql.Open("sqlite", path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = db.Close() }()
+	if _, err := db.ExecContext(t.Context(), "CREATE TABLE theirs (x)"); err != nil {
+		t.Fatal(err)
+	}
+	if s, err := sqlite.Open(t.Context(), path); err == nil {
+		_ = s.Close()
+		t.Error("opened a database that belongs to another program")
+	}
+	var tables int
+	if err := db.QueryRowContext(t.Context(), "SELECT count(*) FROM sqlite_schema").Scan(&tables); err != nil || tables != 1 {
+		t.Errorf("it now has %d tables, %v", tables, err)
 	}
 }

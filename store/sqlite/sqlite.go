@@ -90,6 +90,14 @@ func (s *Store) migrate(ctx context.Context) error {
 	case schemaVersion:
 		return nil
 	case 0:
+		// The file is new, or it is not ours to add tables to.
+		var objects int
+		if err := tx.QueryRowContext(ctx, "SELECT count(*) FROM sqlite_schema").Scan(&objects); err != nil {
+			return err
+		}
+		if objects > 0 {
+			return errors.New("the file is another program's database")
+		}
 	default:
 		return fmt.Errorf("schema version is %d, this build needs %d", v, schemaVersion)
 	}
