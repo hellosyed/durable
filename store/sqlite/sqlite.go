@@ -1,0 +1,321 @@
+// Package sqlite is the default store: one SQLite file in WAL mode, with a
+// driver written in pure Go.
+package sqlite
+
+import (
+	"context"
+	"crypto/sha256"
+	"database/sql"
+	_ "embed"
+	"errors"
+	"fmt"
+	"net/url"
+	"path/filepath"
+	"time"
+
+	"modernc.org/sqlite"
+	sqlite3 "modernc.org/sqlite/lib"
+
+	"github.com/syedshariq-a/durable/store"
+)
+
+//go:embed schema.sql
+var schema string
+
+// schemaVersion is saved in the file's user_version.
+const schemaVersion = 1
+
+// Store is a store.Store in a SQLite file.
+type Store struct {
+	db  *sql.DB
+	now func() time.Time
+}
+
+var _ store.Store = (*Store)(nil)
+
+// Option configures Open.
+type Option func(*Store)
+
+// WithClock sets the clock that leases are measured with. The default is
+// time.Now.
+func WithClock(now func() time.Time) Option {
+	return func(s *Store) { s.now = now }
+}
+
+// Open opens the database at path, creating it if needed.
+func Open(ctx context.Context, path string, opts ...Option) (*Store, error) {
+	abs, err := filepath.Abs(path)
+	if err != nil {
+		return nil, fmt.Errorf("sqlite: %w", err)
+	}
+	// The pragmas are in the DSN so that every pooled connection gets them.
+	// synchronous is FULL because in WAL mode NORMAL can lose the last commits
+	// on power loss, and a journal entry must outlive the step it records.
+	// Transactions take the write lock when they begin, since one that starts
+	// as a read and is upgraded later can fail instead of waiting its turn.
+	q := url.Values{
+		"_busy_timeout": {"10000"},
+		"_pragma":       {"journal_mode(WAL)", "synchronous(FULL)", "foreign_keys(1)"},
+		"_txlock":       {"immediate"},
+	}
+	dsn := url.URL{Scheme: "file", Path: filepath.ToSlash(abs), RawQuery: q.Encode()}
+	db, err := sql.Open("sqlite", dsn.String())
+	if err != nil {
+		return nil, fmt.Errorf("sqlite: open %s: %w", path, err)
+	}
+	s := &Store{db: db, now: time.Now}
+	for _, o := range opts {
+		o(s)
+	}
+	if err := s.migrate(ctx); err != nil {
+		return nil, errors.Join(fmt.Errorf("sqlite: open %s: %w", path, err), db.Close())
+	}
+	return s, nil
+}
+
+// Close closes the database.
+func (s *Store) Close() error { return s.db.Close() }
+
+func (s *Store) migrate(ctx context.Context) error {
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback() }()
+	var v int
+	if err := tx.QueryRowContext(ctx, "PRAGMA user_version").Scan(&v); err != nil {
+		return err
+	}
+	switch v {
+	case schemaVersion:
+		return nil
+	case 0:
+	default:
+		return fmt.Errorf("schema version is %d, this build needs %d", v, schemaVersion)
+	}
+	if _, err := tx.ExecContext(ctx, schema); err != nil {
+		return err
+	}
+	if _, err := tx.ExecContext(ctx, fmt.Sprintf("PRAGMA user_version = %d", schemaVersion)); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
+// CreateRun implements store.Store.
+func (s *Store) CreateRun(ctx context.Context, r store.Run) error {
+	now := s.now().UnixMicro()
+	_, err := s.db.ExecContext(ctx, `
+		INSERT INTO runs (id, workflow, status, input, code_version, created_at, updated_at)
+		VALUES (?, ?, 'pending', ?, ?, ?, ?)
+		ON CONFLICT (id) DO NOTHING`,
+		r.ID, r.Workflow, r.Input, r.CodeVersion, now, now)
+	if err != nil {
+		return fmt.Errorf("sqlite: create run %s: %w", r.ID, err)
+	}
+	return nil
+}
+
+const runColumns = `id, workflow, status, input, output, error, worker, epoch,
+	lease_until, wake_at, code_version, created_at, updated_at`
+
+func scanRun(row *sql.Row) (*store.Run, error) {
+	var (
+		r                 store.Run
+		errMsg, worker    sql.NullString
+		leaseUntil, wake  sql.NullInt64
+		created, modified int64
+	)
+	err := row.Scan(&r.ID, &r.Workflow, &r.Status, &r.Input, &r.Output, &errMsg, &worker, &r.Epoch,
+		&leaseUntil, &wake, &r.CodeVersion, &created, &modified)
+	if err != nil {
+		return nil, err
+	}
+	r.Error, r.Worker = errMsg.String, worker.String
+	r.LeaseUntil, r.WakeAt = fromNull(leaseUntil), fromNull(wake)
+	r.CreatedAt, r.UpdatedAt = fromMicro(created), fromMicro(modified)
+	return &r, nil
+}
+
+// GetRun implements store.Store.
+func (s *Store) GetRun(ctx context.Context, runID string) (*store.Run, error) {
+	r, err := scanRun(s.db.QueryRowContext(ctx, "SELECT "+runColumns+" FROM runs WHERE id = ?", runID))
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, fmt.Errorf("sqlite: get run %s: %w", runID, store.ErrRunNotFound)
+	}
+	if err != nil {
+		return nil, fmt.Errorf("sqlite: get run %s: %w", runID, err)
+	}
+	return r, nil
+}
+
+// Claim implements store.Store. It takes the oldest run that is pending, or
+// that is running under a lease that has expired.
+func (s *Store) Claim(ctx context.Context, worker string, lease time.Duration) (*store.Run, error) {
+	now := s.now()
+	r, err := scanRun(s.db.QueryRowContext(ctx, `
+		UPDATE runs
+		SET status = 'running', worker = ?, epoch = epoch + 1, lease_until = ?, updated_at = ?
+		WHERE id = (
+			SELECT id FROM runs
+			WHERE status IN ('pending', 'running') AND (status = 'pending' OR lease_until <= ?)
+			ORDER BY created_at, id
+			LIMIT 1
+		)
+		RETURNING `+runColumns,
+		worker, now.Add(lease).UnixMicro(), now.UnixMicro(), now.UnixMicro()))
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, nil //nolint:nilnil // The interface defines nil as "nothing to do".
+	}
+	if err != nil {
+		return nil, fmt.Errorf("sqlite: claim: %w", err)
+	}
+	return r, nil
+}
+
+// Heartbeat implements store.Store.
+func (s *Store) Heartbeat(ctx context.Context, runID string, epoch int64, lease time.Duration) error {
+	now := s.now()
+	err := s.fenced(ctx, `UPDATE runs SET lease_until = ?, updated_at = ?
+		WHERE id = ? AND epoch = ? AND status = 'running'`,
+		now.Add(lease).UnixMicro(), now.UnixMicro(), runID, epoch)
+	if err != nil {
+		return fmt.Errorf("sqlite: heartbeat run %s: %w", runID, err)
+	}
+	return nil
+}
+
+// Append implements store.Store. The insert selects from runs, so the epoch
+// check and the write are one statement and nothing can come between them.
+func (s *Store) Append(ctx context.Context, runID string, epoch int64, e store.Entry) error {
+	err := s.fenced(ctx, `
+		INSERT INTO journal (run_id, seq, kind, name, input_hash, output, blob_hash, error, epoch, completed_at)
+		SELECT id, ?, ?, ?, ?, ?, ?, ?, epoch, ? FROM runs WHERE id = ? AND epoch = ?`,
+		e.Seq, e.Kind, e.Name, e.InputHash, e.Output, e.BlobHash, nullString(e.Error),
+		e.CompletedAt.UnixMicro(), runID, epoch)
+	if hasCode(err, sqlite3.SQLITE_CONSTRAINT_PRIMARYKEY) {
+		err = store.ErrSeqTaken
+	}
+	if err != nil {
+		return fmt.Errorf("sqlite: append run %s seq %d: %w", runID, e.Seq, err)
+	}
+	return nil
+}
+
+// Load implements store.Store.
+func (s *Store) Load(ctx context.Context, runID string) (_ []store.Entry, err error) {
+	defer func() {
+		if err != nil {
+			err = fmt.Errorf("sqlite: load run %s: %w", runID, err)
+		}
+	}()
+	rows, err := s.db.QueryContext(ctx, `
+		SELECT seq, kind, name, input_hash, output, blob_hash, error, epoch, completed_at
+		FROM journal WHERE run_id = ? ORDER BY seq`, runID)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = rows.Close() }()
+	var entries []store.Entry
+	for rows.Next() {
+		var (
+			e         store.Entry
+			errMsg    sql.NullString
+			completed int64
+		)
+		if err := rows.Scan(&e.Seq, &e.Kind, &e.Name, &e.InputHash, &e.Output, &e.BlobHash,
+			&errMsg, &e.Epoch, &completed); err != nil {
+			return nil, err
+		}
+		e.Error, e.CompletedAt = errMsg.String, fromMicro(completed)
+		entries = append(entries, e)
+	}
+	return entries, rows.Err()
+}
+
+// SetStatus implements store.Store.
+func (s *Store) SetStatus(
+	ctx context.Context, runID string, epoch int64, status store.Status, out []byte, errMsg string,
+) error {
+	err := s.fenced(ctx, `
+		UPDATE runs SET status = ?1, output = ?2, error = ?3, updated_at = ?4,
+			worker      = CASE WHEN ?1 = 'running' THEN worker END,
+			lease_until = CASE WHEN ?1 = 'running' THEN lease_until END
+		WHERE id = ?5 AND epoch = ?6`,
+		status, out, nullString(errMsg), s.now().UnixMicro(), runID, epoch)
+	if err != nil {
+		return fmt.Errorf("sqlite: set run %s to %s: %w", runID, status, err)
+	}
+	return nil
+}
+
+// PutSignal implements store.Store.
+func (s *Store) PutSignal(ctx context.Context, runID, name string, payload []byte) error {
+	_, err := s.db.ExecContext(ctx, `
+		INSERT INTO signals (run_id, name, payload, received_at) VALUES (?, ?, ?, ?)
+		ON CONFLICT (run_id, name) DO NOTHING`,
+		runID, name, payload, s.now().UnixMicro())
+	if hasCode(err, sqlite3.SQLITE_CONSTRAINT_FOREIGNKEY) {
+		err = store.ErrRunNotFound
+	}
+	if err != nil {
+		return fmt.Errorf("sqlite: signal run %s: %w", runID, err)
+	}
+	return nil
+}
+
+// PutBlob implements store.Store.
+func (s *Store) PutBlob(ctx context.Context, data []byte) ([]byte, error) {
+	if data == nil {
+		data = []byte{} // A nil slice would be stored as NULL.
+	}
+	hash := sha256.Sum256(data)
+	_, err := s.db.ExecContext(ctx,
+		"INSERT INTO blobs (hash, data) VALUES (?, ?) ON CONFLICT (hash) DO NOTHING", hash[:], data)
+	if err != nil {
+		return nil, fmt.Errorf("sqlite: put blob: %w", err)
+	}
+	return hash[:], nil
+}
+
+// GetBlob implements store.Store.
+func (s *Store) GetBlob(ctx context.Context, hash []byte) ([]byte, error) {
+	var data []byte
+	if err := s.db.QueryRowContext(ctx, "SELECT data FROM blobs WHERE hash = ?", hash).Scan(&data); err != nil {
+		return nil, fmt.Errorf("sqlite: get blob %x: %w", hash, err)
+	}
+	return data, nil
+}
+
+// fenced runs a statement that matches a row only while the caller's epoch is
+// the current one.
+func (s *Store) fenced(ctx context.Context, query string, args ...any) error {
+	res, err := s.db.ExecContext(ctx, query, args...)
+	if err != nil {
+		return err
+	}
+	n, err := res.RowsAffected()
+	if err != nil {
+		return err
+	}
+	if n == 0 {
+		return store.ErrStaleEpoch
+	}
+	return nil
+}
+
+func hasCode(err error, code int) bool {
+	var e *sqlite.Error
+	return errors.As(err, &e) && e.Code() == code
+}
+
+func nullString(s string) sql.NullString { return sql.NullString{String: s, Valid: s != ""} }
+
+func fromMicro(us int64) time.Time { return time.UnixMicro(us).UTC() }
+
+func fromNull(us sql.NullInt64) time.Time {
+	if !us.Valid {
+		return time.Time{}
+	}
+	return fromMicro(us.Int64)
+}
