@@ -17,6 +17,11 @@
 // time. Outside of a step, workflow code must not read the clock, use random
 // numbers, read files or the network, range over a map to decide which steps
 // run, start goroutines, or use anything else that can differ between two runs.
-// Do those things inside a step, and use Now for the time. When a replay does
-// not match the journal, the run fails with a NonDeterminismError.
+// Do those things inside a step, use Now for the time, and use Go to run steps at
+// the same time. When a replay does not match the journal, the run fails with a
+// NonDeterminismError.
+//
+// A step's function must not make journaled calls itself. Inside Step that fails
+// the run. Inside Go it is not detected, and may only show up as a mismatch after
+// a crash.
 package durable

@@ -69,7 +69,7 @@ There is no way to ask whether a step has finished, or to wait for whichever is 
 - **Tools marked Exclusive don't use `Go`.** harness promises that they never overlap with anything. The Safe calls of a turn run together with `Go`, then the Exclusive ones run one at a time with `Step`. That is harness's own order. The seqs follow it, so they can differ from the order of the calls in the reply. The model still gets the results in call order.
 - **A tool stopped by a shutdown has no result.** harness turns every tool failure into a result for the model. Here, if the tool failed and the worker is stopping, nothing is journaled and the next worker makes the call again. A tool's own timeout is still a result.
 - **Model calls have one layer of retries**, harness's. It knows which errors may go away and counts the tokens of failed attempts.
-- **A run that reaches a limit completes**, with the limit in `Result.Reason`. A failed run has no output, so its transcript would be lost.
+- **A run that reaches a limit completes**, with the limit in `Result.Reason`. A failed run has no output, only the text of its error, so its transcript would be left in the journal alone. That is what happens when a model call runs out of retries, so set `Deps.Retry` high enough to outlast an outage.
 - **Replayed events are marked.** An observer gets the events of journaled steps with `Replayed` set, and a reply as whole texts.
 
 The rules for running a single tool are copied from harness, which doesn't export them. `TestAgentMatchesInMemory` runs the same scripts through both drivers and compares results and requests.

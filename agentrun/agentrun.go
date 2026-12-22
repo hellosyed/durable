@@ -6,8 +6,11 @@
 // rebuilds the conversation without calling the model or a tool, and the run
 // carries on from the first effect that has no outcome.
 //
-// A run returns what agent.Run returns for the same model and tools, except that
-// a run stopped by a limit is not an error: look at Result.Reason.
+// A run that ends well returns what agent.Run returns for the same model and
+// tools. Two things differ. A run stopped by a limit is not an error: look at
+// Result.Reason. And a run that fails, say because the model can't be reached,
+// has no Result with the transcript so far, only a durable.RunError with the
+// text of the error. Its journal still has every reply.
 package agentrun
 
 import (
