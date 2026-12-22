@@ -142,7 +142,7 @@ Results go through `encoding/json`, so a step's result type has to survive that.
 
 ## Working on it
 
-You need [Go](https://go.dev/) 1.26 or newer, [golangci-lint](https://golangci-lint.run/) 2 and [pre-commit](https://pre-commit.com/). The Postgres tests need Docker, and are skipped without it.
+You need [Go](https://go.dev/) 1.26 or newer, [golangci-lint](https://golangci-lint.run/) 2 and [pre-commit](https://pre-commit.com/). The Postgres tests need Docker and are skipped without it. Use `make test` and not plain `go test`, which may not find the Docker socket on a Mac and then skips them without a word. `DURABLE_REQUIRE_POSTGRES=1` turns the skip into a failure.
 
 ```bash
 make setup

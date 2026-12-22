@@ -85,6 +85,12 @@ func TestBadArguments(t *testing.T) {
 
 func TestRunsShowPostgres(t *testing.T) {
 	url := pgtest.New(t)
+	for range 2 { // The second time shows that the first created nothing.
+		err := run(t.Context(), []string{"-db", url, "runs", "show", "r1"}, &strings.Builder{})
+		if err == nil || !strings.Contains(err.Error(), "no durable tables") {
+			t.Errorf("empty database: got %v", err)
+		}
+	}
 	s, err := postgres.Open(t.Context(), url)
 	if err != nil {
 		t.Fatal(err)

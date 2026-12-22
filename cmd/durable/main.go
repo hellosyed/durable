@@ -67,7 +67,7 @@ type closingStore interface {
 
 func open(ctx context.Context, db string) (closingStore, error) {
 	if strings.HasPrefix(db, "postgres://") || strings.HasPrefix(db, "postgresql://") {
-		return postgres.Open(ctx, db)
+		return postgres.Open(ctx, db, postgres.WithoutMigration())
 	}
 	// Opening a file creates it, which is no help for a misspelled name.
 	if _, err := os.Stat(db); err != nil {

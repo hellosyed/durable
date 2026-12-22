@@ -32,8 +32,9 @@ const (
 
 // Store is a store.Store in a Postgres database.
 type Store struct {
-	pool *pgxpool.Pool
-	now  func() *time.Time
+	pool     *pgxpool.Pool
+	now      func() *time.Time
+	existing bool
 }
 
 var _ store.Store = (*Store)(nil)
@@ -48,6 +49,10 @@ func WithClock(now func() time.Time) Option {
 		s.now = func() *time.Time { t := now(); return &t }
 	}
 }
+
+// WithoutMigration makes Open fail if durable's tables are not there, instead of
+// creating them. It is for tools that only look.
+func WithoutMigration() Option { return func(s *Store) { s.existing = true } }
 
 // Open connects to a database, given as a URL or a keyword string, and creates
 // durable's tables if they are not there. The settings that pgxpool.ParseConfig
@@ -64,7 +69,7 @@ func Open(ctx context.Context, connString string, opts ...Option) (*Store, error
 	for _, o := range opts {
 		o(s)
 	}
-	if err := pgx.BeginFunc(ctx, pool, func(tx pgx.Tx) error { return migrate(ctx, tx) }); err != nil {
+	if err := pgx.BeginFunc(ctx, pool, func(tx pgx.Tx) error { return s.migrate(ctx, tx) }); err != nil {
 		pool.Close()
 		return nil, fmt.Errorf("postgres: open: %w", err)
 	}
@@ -77,7 +82,7 @@ func (s *Store) Close() error {
 	return nil
 }
 
-func migrate(ctx context.Context, tx pgx.Tx) error {
+func (s *Store) migrate(ctx context.Context, tx pgx.Tx) error {
 	if _, err := tx.Exec(ctx, "SELECT pg_advisory_xact_lock($1)", int64(migrationLock)); err != nil {
 		return err
 	}
@@ -94,6 +99,9 @@ func migrate(ctx context.Context, tx pgx.Tx) error {
 			return fmt.Errorf("schema version is %d, this build needs %d", v, schemaVersion)
 		}
 		return nil
+	}
+	if s.existing {
+		return errors.New("the database has no durable tables")
 	}
 	_, err := tx.Exec(ctx, "CREATE SCHEMA IF NOT EXISTS durable;"+schema+fmt.Sprintf(`
 		CREATE TABLE durable.schema_version (version INTEGER NOT NULL);

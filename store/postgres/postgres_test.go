@@ -65,11 +65,11 @@ func TestDatabaseClock(t *testing.T) {
 		t.Fatal(err)
 	}
 	c := store.Claimant{Worker: "w", Workflows: []string{"wf"}}
-	r, err := s.Claim(t.Context(), c, 300*time.Millisecond)
+	r, err := s.Claim(t.Context(), c, time.Minute)
 	if err != nil || r == nil {
 		t.Fatalf("claim: %+v, %v", r, err)
 	}
-	if got := r.LeaseUntil.Sub(r.UpdatedAt); got != 300*time.Millisecond {
+	if got := r.LeaseUntil.Sub(r.UpdatedAt); got != time.Minute {
 		t.Errorf("the lease lasts %v", got)
 	}
 	if r, err := s.Claim(t.Context(), c, time.Minute); err != nil || r != nil {
