@@ -1,94 +1,60 @@
 package durable_test
 
 import (
-	"bytes"
-	"errors"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"slices"
 	"strings"
-	"sync"
 	"testing"
 
 	"github.com/syedshariq-a/durable/failpoint"
+	"github.com/syedshariq-a/durable/internal/crashtest"
 )
 
-// The tests in this file kill a real process. They build the worker with the
-// failpoints tag themselves, so a plain `go test ./...` runs them.
-
-var crashworkerDir string // set once a test has built it
-
-var buildCrashworker = sync.OnceValues(func() (string, error) {
-	dir, err := os.MkdirTemp("", "crashworker")
-	if err != nil {
-		return "", err
-	}
-	crashworkerDir = dir
-	bin := filepath.Join(dir, "crashworker.exe") // Windows needs the suffix, others ignore it.
-	out, err := exec.Command("go", "build", "-tags", "failpoints", "-o", bin, "./internal/crashworker").CombinedOutput()
-	if err != nil {
-		return dir, errors.New(err.Error() + "\n" + string(out))
-	}
-	return dir, nil
-})
+var crashworker = crashtest.NewWorker("./internal/crashworker")
 
 func TestMain(m *testing.M) {
 	code := m.Run()
-	if crashworkerDir != "" {
-		_ = os.RemoveAll(crashworkerDir)
-	}
+	crashworker.Cleanup()
 	os.Exit(code)
 }
 
 // crasher runs crashworker processes that share a database and a calls file.
 type crasher struct {
 	t         *testing.T
-	bin       string
 	db, calls string
 }
 
 func newCrasher(t *testing.T) *crasher {
 	t.Helper()
-	dir, err := buildCrashworker()
-	if err != nil {
-		t.Fatalf("build crashworker: %v", err)
-	}
 	tmp := t.TempDir()
-	return &crasher{
-		t: t, bin: filepath.Join(dir, "crashworker.exe"),
-		db: filepath.Join(tmp, "durable.db"), calls: filepath.Join(tmp, "calls"),
-	}
+	return &crasher{t: t, db: filepath.Join(tmp, "durable.db"), calls: filepath.Join(tmp, "calls")}
 }
 
-func (c *crasher) run(fp string, args ...string) (stdout string, exitCode int) {
+func (c *crasher) run(fp string, args ...string) crashtest.Exit {
 	c.t.Helper()
-	cmd := exec.CommandContext(c.t.Context(), c.bin, append([]string{"-db", c.db, "-calls", c.calls}, args...)...)
-	cmd.Env = append(os.Environ(), failpoint.EnvVar+"="+fp)
-	var out, stderr bytes.Buffer
-	cmd.Stdout, cmd.Stderr = &out, &stderr
-	err := cmd.Run()
-	if _, ok := errors.AsType[*exec.ExitError](err); err != nil && !ok {
-		c.t.Fatalf("run crashworker: %v", err)
+	exit, err := crashworker.Run(c.t.Context(), fp, 0, append([]string{"-db", c.db, "-calls", c.calls}, args...)...)
+	if err != nil {
+		c.t.Fatal(err)
 	}
-	c.t.Logf("crashworker %v failpoint=%q: exit %d\n%s", args, fp, cmd.ProcessState.ExitCode(), stderr.String())
-	return strings.TrimSpace(out.String()), cmd.ProcessState.ExitCode()
+	c.t.Logf("crashworker %v failpoint=%q: exit %d\n%s", args, fp, exit.Code, exit.Stderr)
+	return exit
 }
 
 func (c *crasher) crash(fp string, args ...string) {
 	c.t.Helper()
-	if _, code := c.run(fp, args...); code != failpoint.ExitCode {
+	if code := c.run(fp, args...).Code; code != failpoint.ExitCode {
 		c.t.Fatalf("exit code %d, want %d: the failpoint did not fire", code, failpoint.ExitCode)
 	}
 }
 
 func (c *crasher) finish(args ...string) string {
 	c.t.Helper()
-	out, code := c.run("", args...)
-	if code != 0 {
-		c.t.Fatalf("exit code %d, want 0", code)
+	exit := c.run("", args...)
+	if exit.Code != 0 {
+		c.t.Fatalf("exit code %d, want 0", exit.Code)
 	}
-	return out
+	return strings.TrimSpace(exit.Stdout)
 }
 
 func (c *crasher) wantCalls(want ...string) {
