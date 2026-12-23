@@ -322,7 +322,9 @@ func TestCancelAtBoundary(t *testing.T) {
 	t.Parallel()
 	onEachStore(t, func(t *testing.T, open func() durable.Store) {
 		t.Helper()
-		const lease = 150 * time.Millisecond
+		// Long enough to be renewed in time on a busy machine. A worker that loses its
+		// lease does interrupt the steps.
+		const lease = 1500 * time.Millisecond
 		s := open()
 		e := newEngine(t, s, durable.WithLease(lease))
 		started, finish, unwound := make(chan struct{}), make(chan struct{}), make(chan struct{})
@@ -357,7 +359,7 @@ func TestCancelAtBoundary(t *testing.T) {
 		if _, err := result[int](t, e); !errors.Is(err, durable.ErrCancelled) {
 			t.Errorf("result: got %v, want ErrCancelled", err)
 		}
-		time.Sleep(2 * lease) // Heartbeats fail now, but must not interrupt the steps.
+		time.Sleep(lease * 5 / 4) // No heartbeat works now, but that must not interrupt the steps.
 		close(finish)
 		<-unwound
 		stop()

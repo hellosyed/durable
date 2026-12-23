@@ -155,7 +155,7 @@ func testListRuns(t *testing.T, f *fixture) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		var got []string
+		got := make([]string, 0, len(runs))
 		for _, r := range runs {
 			got = append(got, r.ID)
 			if r.Input != nil || r.Workflow != "wf" || (r.ID == "a") != (r.WaitSignal == "go") {

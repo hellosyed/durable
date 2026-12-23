@@ -169,7 +169,8 @@ func (s *Store) ListRuns(ctx context.Context, limit int) (_ []store.Run, err err
 		}
 	}()
 	columns := strings.Replace(runColumns, "input, output", "NULL, NULL", 1)
-	rows, err := s.db.QueryContext(ctx, //nolint:gosec // The columns are constants.
+	//nolint:gosec // The columns are constants.
+	rows, err := s.db.QueryContext(ctx,
 		"SELECT "+columns+" FROM runs ORDER BY created_at DESC, id DESC LIMIT ?", limit)
 	if err != nil {
 		return nil, err
