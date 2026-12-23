@@ -33,6 +33,12 @@ type Deps struct {
 	Provider provider.Provider
 	Tools    *tool.Registry
 
+	// RequireApproval, if set, picks the tool calls that need a yes from outside
+	// before they run: see Approve and Reject. The run is suspended in the
+	// meantime. The answer must depend on nothing but the call, because it is
+	// asked again on every replay.
+	RequireApproval func(provider.ToolCall) bool
+
 	// Retry says how to repeat model calls that fail for a passing reason. The
 	// zero value is harness's default.
 	Retry retry.Policy
@@ -70,12 +76,16 @@ type Event struct {
 
 // Workflow returns the agent loop as a workflow to register with an engine.
 //
-// Tool calls that harness marks Safe run at the same time. The others run after
-// them, one by one. A model call or a tool that was at work during a crash runs
+// Tool calls that harness marks Safe run at the same time. The others, and those
+// that need approval, run after them, one by one. A model call or a tool that was at work during a crash runs
 // again, so tools with side effects must be safe to repeat.
 func Workflow(d Deps) durable.Workflow[Input, *Result] {
 	return func(ctx durable.Context, in Input) (*Result, error) {
-		w := &worker{deps: d, events: &events{runID: durable.RunID(ctx), observer: d.Observer}}
+		w := &worker{
+			deps:   d,
+			events: &events{runID: durable.RunID(ctx), observer: d.Observer},
+			asked:  map[string]bool{},
+		}
 		w.tools = &toolRunner{tools: d.Tools, outputCap: d.OutputCap, events: w.events}
 		if w.tools.outputCap == 0 {
 			w.tools.outputCap = agent.DefaultOutputCap
@@ -89,6 +99,7 @@ type worker struct {
 	deps   Deps
 	tools  *toolRunner
 	events *events
+	asked  map[string]bool // the approvals that were waited for
 }
 
 func (w *worker) run(ctx durable.Context, in Input) (*Result, error) {
@@ -183,10 +194,16 @@ func (w *worker) runTools(ctx durable.Context, calls []provider.ToolCall) ([]pro
 		replayed *bool // only to be read once the future is done
 	}
 	results := make([]provider.ToolResult, len(calls))
-	step := func(call provider.ToolCall) (string, func(context.Context) (provider.ToolResult, error), *bool) {
+	step := func(call provider.ToolCall, a approval) (string, func(context.Context) (provider.ToolResult, error), *bool) {
 		replayed := true
 		return stepName(call), func(ctx context.Context) (provider.ToolResult, error) {
 			replayed = false
+			if !a.Approved {
+				result := rejected(call, a)
+				w.events.live(agent.ToolStart{Call: call})
+				w.events.live(agent.ToolEnd{Call: call, Result: result})
+				return result, nil
+			}
 			return w.tools.call(ctx, call)
 		}, &replayed
 	}
@@ -199,15 +216,18 @@ func (w *worker) runTools(ctx durable.Context, calls []provider.ToolCall) ([]pro
 	}
 
 	var (
-		safe      []started
-		exclusive []int
+		safe  []started
+		later []int
 	)
+	gated := func(call provider.ToolCall) bool {
+		return w.deps.RequireApproval != nil && w.deps.RequireApproval(call)
+	}
 	for i, call := range calls {
-		if w.tools.exclusive(call) {
-			exclusive = append(exclusive, i)
+		if w.tools.exclusive(call) || gated(call) {
+			later = append(later, i)
 			continue
 		}
-		name, fn, replayed := step(call)
+		name, fn, replayed := step(call, approval{Approved: true})
 		safe = append(safe, started{i, durable.Go(ctx, name, fn, oneAttempt, durable.WithInput(call)), replayed})
 	}
 	for _, s := range safe {
@@ -217,8 +237,12 @@ func (w *worker) runTools(ctx durable.Context, calls []provider.ToolCall) ([]pro
 		}
 		finish(s.index, result, *s.replayed)
 	}
-	for _, i := range exclusive {
-		name, fn, replayed := step(calls[i])
+	for _, i := range later {
+		a := approval{Approved: true}
+		if gated(calls[i]) {
+			a = w.approve(ctx, calls[i])
+		}
+		name, fn, replayed := step(calls[i], a)
 		result, err := durable.Step(ctx, name, fn, oneAttempt, durable.WithInput(calls[i]))
 		if err != nil {
 			return nil, err
@@ -228,12 +252,7 @@ func (w *worker) runTools(ctx durable.Context, calls []provider.ToolCall) ([]pro
 	return results, nil
 }
 
-// stepName names the step of a tool call. The name and id come from the model, so
-// they can hold characters that a step's name can't.
-func stepName(call provider.ToolCall) string {
-	name := strings.ToValidUTF8("tool:"+call.Name+":"+call.ID, "\uFFFD")
-	return strings.ReplaceAll(name, "\x00", "\uFFFD")
-}
+func stepName(call provider.ToolCall) string { return cleanName("tool:" + call.Name + ":" + call.ID) }
 
 // stream makes a model call, repeating it while that may help. It also returns
 // what the failed attempts used.

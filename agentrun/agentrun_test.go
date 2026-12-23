@@ -295,3 +295,91 @@ func TestChangedRequestIsNoticed(t *testing.T) {
 		t.Errorf("got %v, want a NonDeterminismError at seq 1", err)
 	}
 }
+
+// A call that needs approval waits for it while no worker holds the run. The
+// other calls of the turn don't wait with it.
+func TestApprovalGate(t *testing.T) {
+	t.Parallel()
+	s := openStore(t)
+	var read, wrote atomic.Int32
+	count := func(n *atomic.Int32) func(context.Context, none) (string, error) {
+		return func(context.Context, none) (string, error) { n.Add(1); return "ok", nil }
+	}
+	tools, err := tool.NewRegistry(
+		tool.New("read", "", count(&read), tool.WithConcurrency(tool.Safe)),
+		tool.New("write", "", count(&wrote), tool.WithConcurrency(tool.Safe)),
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// The model uses the id write0 twice. One approval must not cover both.
+	script := []fake.Turn{calls("write", "read", "write"), calls("write"), fake.Say("done")}
+	deps := func(turns []fake.Turn) agentrun.Deps {
+		return agentrun.Deps{
+			Provider: fake.New(turns...), Tools: tools,
+			RequireApproval: func(c provider.ToolCall) bool { return c.Name == "write" },
+		}
+	}
+	waitFor := func(signal string) {
+		t.Helper()
+		for deadline := time.Now().Add(20 * time.Second); ; time.Sleep(time.Millisecond) {
+			r, err := s.GetRun(t.Context(), "r1")
+			if err != nil {
+				t.Fatal(err)
+			}
+			if r.WaitSignal == signal {
+				return
+			}
+			if time.Now().After(deadline) {
+				t.Fatalf("the run is %s and waits for %q, want %q", r.Status, r.WaitSignal, signal)
+			}
+		}
+	}
+
+	e, stop := start(t, s, deps(script), core.Config{})
+	waitFor("approve:write0")
+	stop()
+	if read.Load() != 1 || wrote.Load() != 0 {
+		t.Fatalf("before the approval: %d reads and %d writes, want 1 and 0", read.Load(), wrote.Load())
+	}
+	if err := agentrun.Approve(t.Context(), e, "r1", "write0"); err != nil {
+		t.Fatal(err)
+	}
+
+	e, _ = start(t, s, deps(script[1:]), core.Config{}) // Another worker; the first reply is in the journal.
+	waitFor("approve:write2")
+	if wrote.Load() != 1 {
+		t.Errorf("%d writes after one approval, want 1", wrote.Load())
+	}
+	if err := agentrun.Reject(t.Context(), e, "r1", "write2", "too risky"); err != nil {
+		t.Fatal(err)
+	}
+	waitFor("approve:write0#2")
+	if err := durable.Signal(t.Context(), e, "r1", "approve:write0#2", "yes"); err != nil { // Not an approval.
+		t.Fatal(err)
+	}
+	res, err := result(t, e)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if read.Load() != 1 || wrote.Load() != 1 {
+		t.Errorf("%d reads and %d writes, want 1 each", read.Load(), wrote.Load())
+	}
+	var got []provider.ToolResult
+	for _, m := range res.Messages {
+		for _, p := range m.Parts {
+			if r, ok := p.(provider.ToolResult); ok {
+				got = append(got, r)
+			}
+		}
+	}
+	want := []provider.ToolResult{
+		{CallID: "write0", Content: "ok"},
+		{CallID: "read1", Content: "ok"},
+		{CallID: "write2", Content: "not run: the call was not approved: too risky", IsError: true},
+		{CallID: "write0", Content: "not run: the call was not approved: the decision could not be read", IsError: true},
+	}
+	if !reflect.DeepEqual(got, want) {
+		t.Errorf("got  %+v\nwant %+v", got, want)
+	}
+}
