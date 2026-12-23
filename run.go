@@ -46,6 +46,7 @@ type run struct {
 	id      string
 	epoch   int64
 	input   []byte
+	wokenAt time.Time // the store says that this time has passed
 	journal map[int64]store.Entry
 
 	// These belong to the workflow's goroutine.
@@ -64,7 +65,8 @@ type run struct {
 func newRun(ctx context.Context, e *Engine, claimed *store.Run, log *slog.Logger) (*run, context.Context) {
 	ctx, cancel := context.WithCancel(ctx)
 	return &run{
-		engine: e, log: log, id: claimed.ID, epoch: claimed.Epoch, input: claimed.Input, cancel: cancel,
+		engine: e, log: log, id: claimed.ID, epoch: claimed.Epoch, input: claimed.Input, wokenAt: claimed.WakeAt,
+		cancel: cancel,
 	}, ctx
 }
 
@@ -105,6 +107,10 @@ func (r *run) keepLease(ctx context.Context, claimed time.Time) {
 		case err == nil:
 			renewed = start
 			continue
+		case errors.Is(err, store.ErrCancelled):
+			// Nobody else can claim the run now. The workflow notices at its next
+			// call, and the step it is in may finish.
+			return
 		case errors.Is(err, store.ErrStaleEpoch) || time.Since(renewed) >= lease:
 			r.fail(fmt.Errorf("%w: %w", errLease, err))
 			return
@@ -204,6 +210,7 @@ func (r *run) next(ctx context.Context, kind store.Kind, name string, inputHash 
 	r.seq++
 	entry, ok := r.journal[r.seq]
 	if !ok {
+		r.checkOwned(ctx)
 		return r.seq, nil
 	}
 	sameInput := inputHash == nil || entry.InputHash == nil || bytes.Equal(inputHash, entry.InputHash)

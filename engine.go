@@ -69,8 +69,8 @@ func WithWorkerID(id string) Option { return func(e *Engine) { e.workerID = id }
 // worker renews its lease three times in that time for as long as it is alive.
 func WithLease(d time.Duration) Option { return func(e *Engine) { e.lease = d } }
 
-// WithClock sets the clock behind Now and the journal's timestamps. Leases are
-// measured by the store's clock.
+// WithClock sets the clock behind Now, Sleep and the journal's timestamps. Leases,
+// and when to wake a run, are measured by the store's clock.
 func WithClock(c Clock) Option { return func(e *Engine) { e.clock = c } }
 
 // WithLogger sets the logger. The default is slog.Default.
@@ -170,13 +170,16 @@ func Start[In any](ctx context.Context, e *Engine, workflow, runID string, in In
 }
 
 // Result waits for the run to end and returns its output, or a RunError if it
-// failed. The run can be on any worker.
+// failed, or ErrCancelled. The run can be on any worker.
 func Result[Out any](ctx context.Context, e *Engine, runID string) (Out, error) {
 	var out Out
 	for {
 		r, err := e.store.GetRun(ctx, runID)
 		if err != nil {
 			return out, err
+		}
+		if r.Status == store.StatusCancelled {
+			return out, fmt.Errorf("run %s: %w", runID, ErrCancelled)
 		}
 		if r.Status.Terminal() {
 			if r.Status != store.StatusCompleted {
@@ -253,12 +256,18 @@ func (e *Engine) execute(ctx context.Context, claimed *store.Run, claimedAt time
 	// The worker's ctx may have ended by now, but the outcome still counts.
 	sctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), saveTimeout)
 	defer cancel()
+	var wait *suspension
 	switch {
 	case err == nil:
 		err = e.store.SetStatus(sctx, r.id, r.epoch, store.StatusCompleted, out, "")
 	case errors.Is(err, errShutdown):
 		log.InfoContext(sctx, "worker is stopping; handing the run back")
 		err = e.store.SetStatus(sctx, r.id, r.epoch, store.StatusPending, nil, "")
+	case errors.As(err, &wait):
+		log.DebugContext(sctx, "run suspended", "wait", wait)
+		err = e.store.Suspend(sctx, r.id, r.epoch, wait.until)
+	case errors.Is(err, errCancel):
+		err = store.ErrCancelled // The store knows. Logged below.
 	case errors.Is(err, errJournal), errors.Is(err, errLease):
 		// The store failed or another worker has the run, so there is nothing
 		// this worker can save. Logged below.
@@ -266,7 +275,10 @@ func (e *Engine) execute(ctx context.Context, claimed *store.Run, claimedAt time
 		log.WarnContext(sctx, "run failed", "err", err)
 		err = e.store.SetStatus(sctx, r.id, r.epoch, store.StatusFailed, nil, encodeRunError(err))
 	}
-	if err != nil {
+	switch {
+	case errors.Is(err, store.ErrCancelled):
+		log.InfoContext(sctx, "the run was cancelled")
+	case err != nil:
 		log.ErrorContext(sctx, "stopped working on the run", "err", err)
 	}
 }

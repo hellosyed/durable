@@ -37,6 +37,10 @@ func Run(t *testing.T, open Open) {
 		{"SeqTaken", testSeqTaken},
 		{"ConcurrentAppends", testConcurrentAppends},
 		{"Signals", testSignals},
+		{"SuspendUntil", testSuspendUntil},
+		{"SuspendForSignal", testSuspendForSignal},
+		{"SignalAndSuspendTogether", testSignalAndSuspendTogether},
+		{"Cancel", testCancel},
 		{"Blobs", testBlobs},
 	} {
 		t.Run(test.name, func(t *testing.T) {
@@ -140,6 +144,9 @@ func testClaimAndLeaseExpiry(t *testing.T, f *fixture) {
 	}
 	f.create(t, "r1")
 	r := f.mustClaim(t, "a")
+	if err := f.Check(t.Context(), "r1", r.Epoch); err != nil {
+		t.Errorf("check: %v", err)
+	}
 	if r.ID != "r1" || r.Epoch != 1 || r.Worker != "a" || r.Status != store.StatusRunning ||
 		!r.LeaseUntil.Equal(f.clock.Now().Add(time.Minute)) {
 		t.Errorf("claimed run: %+v", r)
@@ -210,7 +217,7 @@ func testClaimFilter(t *testing.T, f *fixture) {
 }
 
 func testEndedRunsAreNotClaimed(t *testing.T, f *fixture) {
-	for _, status := range []store.Status{store.StatusCompleted, store.StatusFailed, store.StatusCancelled} {
+	for _, status := range []store.Status{store.StatusCompleted, store.StatusFailed} {
 		f.create(t, string(status))
 		r := f.mustClaim(t, "a")
 		if err := f.SetStatus(t.Context(), r.ID, r.Epoch, status, []byte("out"), "message"); err != nil {
@@ -296,6 +303,8 @@ func testStaleEpochCannotWrite(t *testing.T, f *fixture) {
 		"append": func() error {
 			return f.Append(ctx, "r1", old.Epoch, store.Entry{Seq: 1, Kind: store.KindStep, Name: "x", CompletedAt: f.clock.Now()})
 		},
+		"check":      func() error { return f.Check(ctx, "r1", old.Epoch) },
+		"suspend":    func() error { return f.Suspend(ctx, "r1", old.Epoch, store.Wait{Signal: "go"}) },
 		"heartbeat":  func() error { return f.Heartbeat(ctx, "r1", old.Epoch, time.Hour) },
 		"set status": func() error { return f.SetStatus(ctx, "r1", old.Epoch, store.StatusCompleted, nil, "") },
 	} {
@@ -439,10 +448,159 @@ func testSignals(t *testing.T, f *fixture) {
 		t.Errorf("signal to a missing run: got %v, want ErrRunNotFound", err)
 	}
 	f.create(t, "r1")
-	for _, payload := range []string{"first", "second"} {
-		if err := f.PutSignal(t.Context(), "r1", "go", []byte(payload)); err != nil {
+	f.create(t, "r2")
+	if _, ok, err := f.GetSignal(t.Context(), "r1", "go"); ok || err != nil {
+		t.Errorf("before the signal: %v, %v", ok, err)
+	}
+	for _, send := range []struct {
+		payload string
+		want    error
+	}{{"first", nil}, {"first", nil}, {"second", store.ErrSignalTaken}} {
+		if err := f.PutSignal(t.Context(), "r1", "go", []byte(send.payload)); !errors.Is(err, send.want) {
+			t.Errorf("signal %s: got %v, want %v", send.payload, err, send.want)
+		}
+	}
+	if payload, ok, err := f.GetSignal(t.Context(), "r1", "go"); string(payload) != "first" || !ok || err != nil {
+		t.Errorf("got %q, %v, %v", payload, ok, err)
+	}
+	if _, ok, err := f.GetSignal(t.Context(), "r2", "go"); ok || err != nil {
+		t.Errorf("another run has it too: %v, %v", ok, err)
+	}
+}
+
+func (f *fixture) suspend(t *testing.T, r *store.Run, w store.Wait) {
+	t.Helper()
+	if err := f.Suspend(t.Context(), r.ID, r.Epoch, w); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func testSuspendUntil(t *testing.T, f *fixture) {
+	f.create(t, "r1")
+	wake := f.clock.Now().Add(time.Hour)
+	f.suspend(t, f.mustClaim(t, "a"), store.Wait{Until: wake})
+	if r := f.get(t, "r1"); r.Status != store.StatusWaiting || !r.WakeAt.Equal(wake) || r.Worker != "" || !r.LeaseUntil.IsZero() {
+		t.Errorf("suspended run: %+v", r)
+	}
+	f.clock.advance(time.Hour - time.Microsecond)
+	if r := f.claim(t, claimant("b")); r != nil {
+		t.Fatalf("claimed %+v too early", r)
+	}
+	f.clock.advance(time.Microsecond)
+	r := f.mustClaim(t, "b")
+	if r.Epoch != 2 || r.Status != store.StatusRunning || !r.WakeAt.Equal(wake) {
+		t.Errorf("claimed run: %+v", r)
+	}
+
+	// The timer is gone once the run waits for something else.
+	f.suspend(t, r, store.Wait{Signal: "go"})
+	if r := f.claim(t, claimant("b")); r != nil {
+		t.Errorf("claimed %+v, which waits for a signal", r)
+	}
+}
+
+func testSuspendForSignal(t *testing.T, f *fixture) {
+	f.create(t, "r1")
+	f.create(t, "r2")
+	first, second := f.mustClaim(t, "a"), f.mustClaim(t, "a")
+	f.suspend(t, first, store.Wait{Signal: "go"})
+	f.suspend(t, second, store.Wait{Signal: "go"})
+	if r := f.get(t, "r1"); r.Status != store.StatusWaiting || r.WaitSignal != "go" || !r.WakeAt.IsZero() {
+		t.Errorf("suspended run: %+v", r)
+	}
+	if err := f.PutSignal(t.Context(), "r2", "other", nil); err != nil {
+		t.Fatal(err)
+	}
+	f.clock.advance(time.Hour)
+	if r := f.claim(t, claimant("b")); r != nil {
+		t.Fatalf("claimed %+v without its signal", r)
+	}
+	if err := f.PutSignal(t.Context(), "r2", "go", nil); err != nil {
+		t.Fatal(err)
+	}
+	r := f.mustClaim(t, "b")
+	if r.ID != "r2" || r.WaitSignal != "" {
+		t.Errorf("claimed run: %+v, want r2", r)
+	}
+	// A signal that came first does not get lost.
+	f.suspend(t, r, store.Wait{Signal: "other"})
+	if r := f.mustClaim(t, "b"); r.ID != "r2" {
+		t.Errorf("claimed run: %+v, want r2", r)
+	}
+}
+
+// A signal that arrives while the run is being suspended must wake it.
+func testSignalAndSuspendTogether(t *testing.T, f *fixture) {
+	for round := range 40 {
+		id := fmt.Sprintf("r%d", round)
+		f.create(t, id)
+		r := f.mustClaim(t, "a")
+		var wg sync.WaitGroup
+		wg.Go(func() {
+			if err := f.PutSignal(t.Context(), id, "go", nil); err != nil {
+				t.Error(err)
+			}
+		})
+		if err := f.Suspend(t.Context(), id, r.Epoch, store.Wait{Signal: "go"}); err != nil {
 			t.Error(err)
 		}
+		wg.Wait()
+		r = f.mustClaim(t, "b")
+		if err := f.SetStatus(t.Context(), id, r.Epoch, store.StatusCompleted, nil, ""); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
+func testCancel(t *testing.T, f *fixture) {
+	ctx := t.Context()
+	if err := f.CancelRun(ctx, "nope"); !errors.Is(err, store.ErrRunNotFound) {
+		t.Errorf("missing run: got %v, want ErrRunNotFound", err)
+	}
+	for _, id := range []string{"running", "waiting", "completed", "pending"} {
+		f.create(t, id)
+		f.clock.advance(time.Second)
+	}
+	running, waiting, completed := f.mustClaim(t, "a"), f.mustClaim(t, "a"), f.mustClaim(t, "a")
+	f.suspend(t, waiting, store.Wait{Until: f.clock.Now()})
+	if err := f.SetStatus(ctx, completed.ID, completed.Epoch, store.StatusCompleted, []byte("out"), ""); err != nil {
+		t.Fatal(err)
+	}
+	for id, want := range map[string]error{"pending": nil, "running": nil, "waiting": nil, "completed": store.ErrRunEnded} {
+		for range 2 { // Cancelling twice is fine.
+			if err := f.CancelRun(ctx, id); !errors.Is(err, want) {
+				t.Errorf("cancel a %s run: got %v, want %v", id, err, want)
+			}
+		}
+	}
+	if r := f.get(t, "completed"); r.Status != store.StatusCompleted || string(r.Output) != "out" {
+		t.Errorf("completed run: %+v", r)
+	}
+	if r := f.get(t, "running"); r.Status != store.StatusCancelled || r.Worker != "" || !r.LeaseUntil.IsZero() {
+		t.Errorf("cancelled run: %+v", r)
+	}
+	f.clock.advance(time.Hour)
+	if r := f.claim(t, claimant("b")); r != nil {
+		t.Errorf("claimed %+v", r)
+	}
+
+	// The worker that had it finds out, and can't bring it back.
+	for name, call := range map[string]func() error{
+		"check":     func() error { return f.Check(ctx, "running", running.Epoch) },
+		"heartbeat": func() error { return f.Heartbeat(ctx, "running", running.Epoch, time.Hour) },
+		"complete": func() error {
+			return f.SetStatus(ctx, "running", running.Epoch, store.StatusCompleted, nil, "")
+		},
+		"suspend": func() error { return f.Suspend(ctx, "running", running.Epoch, store.Wait{Signal: "go"}) },
+	} {
+		if err := call(); !errors.Is(err, store.ErrCancelled) {
+			t.Errorf("%s: got %v, want ErrCancelled", name, err)
+		}
+	}
+	// But what its last step did is still recorded.
+	entry := store.Entry{Seq: 1, Kind: store.KindStep, Name: "x", CompletedAt: f.clock.Now()}
+	if err := f.Append(ctx, "running", running.Epoch, entry); err != nil {
+		t.Errorf("append: %v", err)
 	}
 }
 

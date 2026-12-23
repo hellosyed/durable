@@ -21,3 +21,4 @@ coverage.*
 # Local work on several modules
 go.work
 go.work.sum
+testdata/rapid/

@@ -3,6 +3,7 @@
 package postgres
 
 import (
+	"bytes"
 	"context"
 	"crypto/sha256"
 	_ "embed"
@@ -21,7 +22,7 @@ import (
 var schema string
 
 const (
-	schemaVersion = 1
+	schemaVersion = 2
 	// migrationLock keeps two workers from creating the tables at the same time.
 	// The number only has to differ from other users of advisory locks.
 	migrationLock = 0x64757261626c65 // "durable"
@@ -126,20 +127,21 @@ func (s *Store) CreateRun(ctx context.Context, r store.Run) error {
 }
 
 const runColumns = `runs.id, workflow, status, input, output, error, worker, epoch,
-	lease_until, wake_at, code_version, created_at, updated_at`
+	lease_until, wake_at, wait_signal, code_version, created_at, updated_at`
 
 func scanRun(row pgx.Row) (*store.Run, error) {
 	var (
 		r                store.Run
 		errMsg, worker   *string
+		signal           *string
 		leaseUntil, wake *time.Time
 	)
 	err := row.Scan(&r.ID, &r.Workflow, &r.Status, &r.Input, &r.Output, &errMsg, &worker, &r.Epoch,
-		&leaseUntil, &wake, &r.CodeVersion, &r.CreatedAt, &r.UpdatedAt)
+		&leaseUntil, &wake, &signal, &r.CodeVersion, &r.CreatedAt, &r.UpdatedAt)
 	if err != nil {
 		return nil, err
 	}
-	r.Error, r.Worker = orZero(errMsg), orZero(worker)
+	r.Error, r.Worker, r.WaitSignal = orZero(errMsg), orZero(worker), orZero(signal)
 	r.LeaseUntil, r.WakeAt = orZero(leaseUntil).UTC(), orZero(wake).UTC()
 	r.CreatedAt, r.UpdatedAt = r.CreatedAt.UTC(), r.UpdatedAt.UTC()
 	return &r, nil
@@ -164,8 +166,11 @@ func (s *Store) Claim(ctx context.Context, c store.Claimant, lease time.Duration
 		WITH clock AS (SELECT COALESCE($1::timestamptz, now()) AS t),
 		next AS MATERIALIZED (
 			SELECT id FROM durable.runs
-			WHERE status IN ('pending', 'running')
-				AND (status = 'pending' OR lease_until <= (SELECT t FROM clock))
+			WHERE status IN ('pending', 'running', 'waiting') AND (
+					status = 'pending'
+					OR status = 'running' AND lease_until <= (SELECT t FROM clock)
+					OR status = 'waiting' AND (wake_at <= (SELECT t FROM clock) OR EXISTS (
+						SELECT 1 FROM durable.signals WHERE run_id = runs.id AND name = runs.wait_signal)))
 				AND workflow = ANY($2)
 				AND (epoch = 0 OR code_version = $3 OR code_version = ANY($4))
 			ORDER BY created_at, id
@@ -174,7 +179,7 @@ func (s *Store) Claim(ctx context.Context, c store.Claimant, lease time.Duration
 		)
 		UPDATE durable.runs
 		SET status = 'running', worker = $5, epoch = epoch + 1, updated_at = t,
-			lease_until = t + $6::interval,
+			lease_until = t + $6::interval, wait_signal = NULL,
 			code_version = CASE WHEN epoch = 0 THEN $3 ELSE code_version END
 		FROM next, clock
 		WHERE runs.id = next.id
@@ -189,9 +194,33 @@ func (s *Store) Claim(ctx context.Context, c store.Claimant, lease time.Duration
 	return r, nil
 }
 
+// Check implements store.Store.
+func (s *Store) Check(ctx context.Context, runID string, epoch int64) error {
+	if err := s.owned(ctx, runID, epoch); err != nil {
+		return fmt.Errorf("postgres: check run %s: %w", runID, err)
+	}
+	return nil
+}
+
+func (s *Store) owned(ctx context.Context, runID string, epoch int64) error {
+	var status store.Status
+	err := s.pool.QueryRow(ctx, "SELECT status FROM durable.runs WHERE id = $1 AND epoch = $2", runID, epoch).Scan(&status)
+	switch {
+	case errors.Is(err, pgx.ErrNoRows):
+		return store.ErrStaleEpoch
+	case err != nil:
+		return err
+	case status == store.StatusCancelled:
+		return store.ErrCancelled
+	case status != store.StatusRunning:
+		return store.ErrStaleEpoch
+	}
+	return nil
+}
+
 // Heartbeat implements store.Store.
 func (s *Store) Heartbeat(ctx context.Context, runID string, epoch int64, lease time.Duration) error {
-	err := s.fenced(ctx, `
+	err := s.fenced(ctx, runID, epoch, `
 		UPDATE durable.runs SET updated_at = t, lease_until = t + $2::interval
 		FROM (SELECT COALESCE($1::timestamptz, now()) AS t)
 		WHERE id = $3 AND epoch = $4 AND status = 'running'`,
@@ -210,7 +239,7 @@ func (s *Store) Heartbeat(ctx context.Context, runID string, epoch int64, lease 
 // share the lock, but a claim can't be made while one holds it. If a claim came
 // first, FOR SHARE waits for it and checks the epoch again.
 func (s *Store) Append(ctx context.Context, runID string, epoch int64, e store.Entry) error {
-	err := s.fenced(ctx, `
+	err := s.fenced(ctx, runID, epoch, `
 		INSERT INTO durable.journal
 			(run_id, seq, kind, name, input_hash, output, blob_hash, error, epoch, completed_at)
 		SELECT id, $3, $4, $5, $6, $7, $8, $9, epoch, $10 FROM durable.runs
@@ -251,11 +280,10 @@ func (s *Store) Load(ctx context.Context, runID string) ([]store.Entry, error) {
 func (s *Store) SetStatus(
 	ctx context.Context, runID string, epoch int64, status store.Status, out []byte, errMsg string,
 ) error {
-	err := s.fenced(ctx, `
+	err := s.fenced(ctx, runID, epoch, `
 		UPDATE durable.runs SET status = $1, output = $2, error = $3, updated_at = COALESCE($4::timestamptz, now()),
-			worker      = CASE WHEN $1 = 'running' THEN worker END,
-			lease_until = CASE WHEN $1 = 'running' THEN lease_until END
-		WHERE id = $5 AND epoch = $6`,
+			worker = NULL, lease_until = NULL
+		WHERE id = $5 AND epoch = $6 AND status = 'running'`,
 		string(status), out, orNull(errMsg), s.now(), runID, epoch)
 	if err != nil {
 		return fmt.Errorf("postgres: set run %s to %s: %w", runID, status, err)
@@ -263,9 +291,61 @@ func (s *Store) SetStatus(
 	return nil
 }
 
+// Suspend implements store.Store.
+func (s *Store) Suspend(ctx context.Context, runID string, epoch int64, w store.Wait) error {
+	var wake *time.Time
+	if !w.Until.IsZero() {
+		wake = &w.Until
+	}
+	err := s.fenced(ctx, runID, epoch, `
+		UPDATE durable.runs SET status = 'waiting', wake_at = $1, wait_signal = $2,
+			updated_at = COALESCE($3::timestamptz, now()), worker = NULL, lease_until = NULL
+		WHERE id = $4 AND epoch = $5 AND status = 'running'`,
+		wake, orNull(w.Signal), s.now(), runID, epoch)
+	if err != nil {
+		return fmt.Errorf("postgres: suspend run %s: %w", runID, err)
+	}
+	return nil
+}
+
+// CancelRun implements store.Store.
+func (s *Store) CancelRun(ctx context.Context, runID string) error {
+	tag, err := s.pool.Exec(ctx, `
+		UPDATE durable.runs SET status = 'cancelled', updated_at = COALESCE($1::timestamptz, now()),
+			worker = NULL, lease_until = NULL
+		WHERE id = $2 AND status IN ('pending', 'running', 'waiting')`, s.now(), runID)
+	if err != nil {
+		return fmt.Errorf("postgres: cancel run %s: %w", runID, err)
+	}
+	if tag.RowsAffected() > 0 {
+		return nil
+	}
+	r, err := s.GetRun(ctx, runID)
+	if err != nil {
+		return err
+	}
+	if r.Status != store.StatusCancelled {
+		return fmt.Errorf("postgres: cancel run %s: %w", runID, store.ErrRunEnded)
+	}
+	return nil
+}
+
+// GetSignal implements store.Store.
+func (s *Store) GetSignal(ctx context.Context, runID, name string) (payload []byte, ok bool, err error) {
+	err = s.pool.QueryRow(ctx,
+		"SELECT payload FROM durable.signals WHERE run_id = $1 AND name = $2", runID, name).Scan(&payload)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return nil, false, nil
+	}
+	if err != nil {
+		return nil, false, fmt.Errorf("postgres: get signal %q of run %s: %w", name, runID, err)
+	}
+	return payload, true, nil
+}
+
 // PutSignal implements store.Store.
 func (s *Store) PutSignal(ctx context.Context, runID, name string, payload []byte) error {
-	_, err := s.pool.Exec(ctx, `
+	tag, err := s.pool.Exec(ctx, `
 		INSERT INTO durable.signals (run_id, name, payload, received_at)
 		VALUES ($1, $2, $3, COALESCE($4::timestamptz, now()))
 		ON CONFLICT (run_id, name) DO NOTHING`,
@@ -276,7 +356,15 @@ func (s *Store) PutSignal(ctx context.Context, runID, name string, payload []byt
 	if err != nil {
 		return fmt.Errorf("postgres: signal run %s: %w", runID, err)
 	}
-	return nil
+	if tag.RowsAffected() > 0 {
+		return nil
+	}
+	// Signals never change, so this can be read afterwards.
+	old, _, err := s.GetSignal(ctx, runID, name)
+	if err == nil && !bytes.Equal(old, payload) {
+		err = fmt.Errorf("postgres: signal run %s: %q: %w", runID, name, store.ErrSignalTaken)
+	}
+	return err
 }
 
 // PutBlob implements store.Store.
@@ -303,16 +391,19 @@ func (s *Store) GetBlob(ctx context.Context, hash []byte) ([]byte, error) {
 }
 
 // fenced runs a statement that matches a row only while the caller's epoch is
-// the current one.
-func (s *Store) fenced(ctx context.Context, query string, args ...any) error {
+// the current one, and says why if it matches none.
+func (s *Store) fenced(ctx context.Context, runID string, epoch int64, query string, args ...any) error {
 	tag, err := s.pool.Exec(ctx, query, args...)
 	if err != nil {
 		return err
 	}
-	if tag.RowsAffected() == 0 {
-		return store.ErrStaleEpoch
+	if tag.RowsAffected() > 0 {
+		return nil
 	}
-	return nil
+	if err := s.owned(ctx, runID, epoch); err != nil {
+		return err
+	}
+	return store.ErrStaleEpoch
 }
 
 func hasCode(err error, code string) bool {

@@ -3,6 +3,7 @@
 package sqlite
 
 import (
+	"bytes"
 	"context"
 	"crypto/sha256"
 	"database/sql"
@@ -24,7 +25,7 @@ import (
 var schema string
 
 // schemaVersion is saved in the file's user_version.
-const schemaVersion = 1
+const schemaVersion = 2
 
 // Store is a store.Store in a SQLite file.
 type Store struct {
@@ -126,21 +127,22 @@ func (s *Store) CreateRun(ctx context.Context, r store.Run) error {
 }
 
 const runColumns = `id, workflow, status, input, output, error, worker, epoch,
-	lease_until, wake_at, code_version, created_at, updated_at`
+	lease_until, wake_at, wait_signal, code_version, created_at, updated_at`
 
 func scanRun(row *sql.Row) (*store.Run, error) {
 	var (
 		r                 store.Run
 		errMsg, worker    sql.NullString
+		signal            sql.NullString
 		leaseUntil, wake  sql.NullInt64
 		created, modified int64
 	)
 	err := row.Scan(&r.ID, &r.Workflow, &r.Status, &r.Input, &r.Output, &errMsg, &worker, &r.Epoch,
-		&leaseUntil, &wake, &r.CodeVersion, &created, &modified)
+		&leaseUntil, &wake, &signal, &r.CodeVersion, &created, &modified)
 	if err != nil {
 		return nil, err
 	}
-	r.Error, r.Worker = errMsg.String, worker.String
+	r.Error, r.Worker, r.WaitSignal = errMsg.String, worker.String, signal.String
 	r.LeaseUntil, r.WakeAt = fromNull(leaseUntil), fromNull(wake)
 	r.CreatedAt, r.UpdatedAt = fromMicro(created), fromMicro(modified)
 	return &r, nil
@@ -172,10 +174,15 @@ func (s *Store) Claim(ctx context.Context, c store.Claimant, lease time.Duration
 	r, err := scanRun(s.db.QueryRowContext(ctx, `
 		UPDATE runs
 		SET status = 'running', worker = ?1, epoch = epoch + 1, lease_until = ?2, updated_at = ?3,
+			wait_signal = NULL,
 			code_version = CASE WHEN epoch = 0 THEN ?4 ELSE code_version END
 		WHERE id = (
 			SELECT id FROM runs
-			WHERE status IN ('pending', 'running') AND (status = 'pending' OR lease_until <= ?3)
+			WHERE status IN ('pending', 'running', 'waiting') AND (
+					status = 'pending'
+					OR status = 'running' AND lease_until <= ?3
+					OR status = 'waiting' AND (wake_at <= ?3 OR EXISTS (
+						SELECT 1 FROM signals WHERE run_id = runs.id AND name = runs.wait_signal)))
 				AND workflow IN (SELECT value FROM json_each(?5))
 				AND (epoch = 0 OR code_version IN (SELECT value FROM json_each(?6)))
 			ORDER BY created_at, id
@@ -192,10 +199,34 @@ func (s *Store) Claim(ctx context.Context, c store.Claimant, lease time.Duration
 	return r, nil
 }
 
+// Check implements store.Store.
+func (s *Store) Check(ctx context.Context, runID string, epoch int64) error {
+	if err := s.owned(ctx, runID, epoch); err != nil {
+		return fmt.Errorf("sqlite: check run %s: %w", runID, err)
+	}
+	return nil
+}
+
+func (s *Store) owned(ctx context.Context, runID string, epoch int64) error {
+	var status store.Status
+	err := s.db.QueryRowContext(ctx, "SELECT status FROM runs WHERE id = ? AND epoch = ?", runID, epoch).Scan(&status)
+	switch {
+	case errors.Is(err, sql.ErrNoRows):
+		return store.ErrStaleEpoch
+	case err != nil:
+		return err
+	case status == store.StatusCancelled:
+		return store.ErrCancelled
+	case status != store.StatusRunning:
+		return store.ErrStaleEpoch
+	}
+	return nil
+}
+
 // Heartbeat implements store.Store.
 func (s *Store) Heartbeat(ctx context.Context, runID string, epoch int64, lease time.Duration) error {
 	now := s.now()
-	err := s.fenced(ctx, `UPDATE runs SET lease_until = ?, updated_at = ?
+	err := s.fenced(ctx, runID, epoch, `UPDATE runs SET lease_until = ?, updated_at = ?
 		WHERE id = ? AND epoch = ? AND status = 'running'`,
 		now.Add(lease).UnixMicro(), now.UnixMicro(), runID, epoch)
 	if err != nil {
@@ -207,7 +238,7 @@ func (s *Store) Heartbeat(ctx context.Context, runID string, epoch int64, lease 
 // Append implements store.Store. The insert selects from runs, so the epoch
 // check and the write are one statement and nothing can come between them.
 func (s *Store) Append(ctx context.Context, runID string, epoch int64, e store.Entry) error {
-	err := s.fenced(ctx, `
+	err := s.fenced(ctx, runID, epoch, `
 		INSERT INTO journal (run_id, seq, kind, name, input_hash, output, blob_hash, error, epoch, completed_at)
 		SELECT id, ?, ?, ?, ?, ?, ?, ?, epoch, ? FROM runs WHERE id = ? AND epoch = ?`,
 		e.Seq, e.Kind, e.Name, e.InputHash, e.Output, e.BlobHash, nullString(e.Error),
@@ -256,11 +287,9 @@ func (s *Store) Load(ctx context.Context, runID string) (_ []store.Entry, err er
 func (s *Store) SetStatus(
 	ctx context.Context, runID string, epoch int64, status store.Status, out []byte, errMsg string,
 ) error {
-	err := s.fenced(ctx, `
-		UPDATE runs SET status = ?1, output = ?2, error = ?3, updated_at = ?4,
-			worker      = CASE WHEN ?1 = 'running' THEN worker END,
-			lease_until = CASE WHEN ?1 = 'running' THEN lease_until END
-		WHERE id = ?5 AND epoch = ?6`,
+	err := s.fenced(ctx, runID, epoch, `
+		UPDATE runs SET status = ?, output = ?, error = ?, updated_at = ?, worker = NULL, lease_until = NULL
+		WHERE id = ? AND epoch = ? AND status = 'running'`,
 		status, out, nullString(errMsg), s.now().UnixMicro(), runID, epoch)
 	if err != nil {
 		return fmt.Errorf("sqlite: set run %s to %s: %w", runID, status, err)
@@ -268,9 +297,57 @@ func (s *Store) SetStatus(
 	return nil
 }
 
+// Suspend implements store.Store.
+func (s *Store) Suspend(ctx context.Context, runID string, epoch int64, w store.Wait) error {
+	wake := sql.NullInt64{Int64: w.Until.UnixMicro(), Valid: !w.Until.IsZero()}
+	err := s.fenced(ctx, runID, epoch, `
+		UPDATE runs SET status = 'waiting', wake_at = ?, wait_signal = ?, updated_at = ?,
+			worker = NULL, lease_until = NULL
+		WHERE id = ? AND epoch = ? AND status = 'running'`,
+		wake, nullString(w.Signal), s.now().UnixMicro(), runID, epoch)
+	if err != nil {
+		return fmt.Errorf("sqlite: suspend run %s: %w", runID, err)
+	}
+	return nil
+}
+
+// CancelRun implements store.Store.
+func (s *Store) CancelRun(ctx context.Context, runID string) error {
+	res, err := s.db.ExecContext(ctx, `
+		UPDATE runs SET status = 'cancelled', updated_at = ?, worker = NULL, lease_until = NULL
+		WHERE id = ? AND status IN ('pending', 'running', 'waiting')`, s.now().UnixMicro(), runID)
+	if err != nil {
+		return fmt.Errorf("sqlite: cancel run %s: %w", runID, err)
+	}
+	if n, err := res.RowsAffected(); err != nil || n > 0 {
+		return err
+	}
+	r, err := s.GetRun(ctx, runID)
+	if err != nil {
+		return err
+	}
+	if r.Status != store.StatusCancelled {
+		return fmt.Errorf("sqlite: cancel run %s: %w", runID, store.ErrRunEnded)
+	}
+	return nil
+}
+
+// GetSignal implements store.Store.
+func (s *Store) GetSignal(ctx context.Context, runID, name string) (payload []byte, ok bool, err error) {
+	err = s.db.QueryRowContext(ctx,
+		"SELECT payload FROM signals WHERE run_id = ? AND name = ?", runID, name).Scan(&payload)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, false, nil
+	}
+	if err != nil {
+		return nil, false, fmt.Errorf("sqlite: get signal %q of run %s: %w", name, runID, err)
+	}
+	return payload, true, nil
+}
+
 // PutSignal implements store.Store.
 func (s *Store) PutSignal(ctx context.Context, runID, name string, payload []byte) error {
-	_, err := s.db.ExecContext(ctx, `
+	res, err := s.db.ExecContext(ctx, `
 		INSERT INTO signals (run_id, name, payload, received_at) VALUES (?, ?, ?, ?)
 		ON CONFLICT (run_id, name) DO NOTHING`,
 		runID, name, payload, s.now().UnixMicro())
@@ -280,7 +357,15 @@ func (s *Store) PutSignal(ctx context.Context, runID, name string, payload []byt
 	if err != nil {
 		return fmt.Errorf("sqlite: signal run %s: %w", runID, err)
 	}
-	return nil
+	if n, err := res.RowsAffected(); err != nil || n > 0 {
+		return err
+	}
+	// Signals never change, so this can be read afterwards.
+	old, _, err := s.GetSignal(ctx, runID, name)
+	if err == nil && !bytes.Equal(old, payload) {
+		err = fmt.Errorf("sqlite: signal run %s: %q: %w", runID, name, store.ErrSignalTaken)
+	}
+	return err
 }
 
 // PutBlob implements store.Store.
@@ -307,8 +392,8 @@ func (s *Store) GetBlob(ctx context.Context, hash []byte) ([]byte, error) {
 }
 
 // fenced runs a statement that matches a row only while the caller's epoch is
-// the current one.
-func (s *Store) fenced(ctx context.Context, query string, args ...any) error {
+// the current one, and says why if it matches none.
+func (s *Store) fenced(ctx context.Context, runID string, epoch int64, query string, args ...any) error {
 	res, err := s.db.ExecContext(ctx, query, args...)
 	if err != nil {
 		return err
@@ -317,10 +402,13 @@ func (s *Store) fenced(ctx context.Context, query string, args ...any) error {
 	if err != nil {
 		return err
 	}
-	if n == 0 {
-		return store.ErrStaleEpoch
+	if n > 0 {
+		return nil
 	}
-	return nil
+	if err := s.owned(ctx, runID, epoch); err != nil {
+		return err
+	}
+	return store.ErrStaleEpoch
 }
 
 func hasCode(err error, code int) bool {

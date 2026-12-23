@@ -10,12 +10,13 @@ CREATE TABLE runs (
   worker       TEXT,
   epoch        INTEGER NOT NULL DEFAULT 0,
   lease_until  INTEGER,
-  wake_at      INTEGER,         -- earliest timer, for waiting runs
+  wake_at      INTEGER,         -- the timer of a waiting run
+  wait_signal  TEXT,            -- or the signal it waits for
   code_version TEXT NOT NULL,
   created_at   INTEGER NOT NULL,
   updated_at   INTEGER NOT NULL
 );
-CREATE INDEX runs_claimable ON runs (created_at, id) WHERE status IN ('pending', 'running');
+CREATE INDEX runs_claimable ON runs (created_at, id) WHERE status IN ('pending', 'running', 'waiting');
 CREATE TABLE journal (
   run_id       TEXT NOT NULL REFERENCES runs(id),
   seq          INTEGER NOT NULL,

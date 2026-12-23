@@ -8,12 +8,13 @@ CREATE TABLE durable.runs (
   worker       TEXT,
   epoch        BIGINT NOT NULL DEFAULT 0,
   lease_until  TIMESTAMPTZ,
-  wake_at      TIMESTAMPTZ,     -- earliest timer, for waiting runs
+  wake_at      TIMESTAMPTZ,     -- the timer of a waiting run
+  wait_signal  TEXT,            -- or the signal it waits for
   code_version TEXT NOT NULL,
   created_at   TIMESTAMPTZ NOT NULL,
   updated_at   TIMESTAMPTZ NOT NULL
 );
-CREATE INDEX runs_claimable ON durable.runs (created_at, id) WHERE status IN ('pending', 'running');
+CREATE INDEX runs_claimable ON durable.runs (created_at, id) WHERE status IN ('pending', 'running', 'waiting');
 CREATE TABLE durable.journal (
   run_id       TEXT NOT NULL REFERENCES durable.runs(id),
   seq          BIGINT NOT NULL,

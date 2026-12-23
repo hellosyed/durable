@@ -11,6 +11,12 @@ import (
 var (
 	// ErrRunNotFound means no run has that id.
 	ErrRunNotFound = store.ErrRunNotFound
+	// ErrCancelled is what Result returns for a run that was cancelled.
+	ErrCancelled = store.ErrCancelled
+	// ErrRunEnded means the run can't be cancelled, because it completed or failed.
+	ErrRunEnded = store.ErrRunEnded
+	// ErrSignalTaken means the run already got another payload under that name.
+	ErrSignalTaken = store.ErrSignalTaken
 	// ErrUnknownWorkflow means the engine has no workflow with that name.
 	ErrUnknownWorkflow = errors.New("workflow is not registered")
 )

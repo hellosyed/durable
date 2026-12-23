@@ -14,6 +14,13 @@ var (
 	ErrStaleEpoch = errors.New("stale epoch: run was claimed by another worker")
 	// ErrSeqTaken means the journal already has an entry at that seq.
 	ErrSeqTaken = errors.New("journal seq already taken")
+	// ErrCancelled means the run was cancelled.
+	ErrCancelled = errors.New("run was cancelled")
+	// ErrRunEnded means the run had already completed or failed.
+	ErrRunEnded = errors.New("run has already ended")
+	// ErrSignalTaken means the run already has a signal with that name and
+	// another payload.
+	ErrSignalTaken = errors.New("signal was already sent with another payload")
 	// ErrRunNotFound means no run has that id.
 	ErrRunNotFound = errors.New("run not found")
 )
@@ -59,7 +66,8 @@ type Run struct {
 	Worker      string
 	Epoch       int64
 	LeaseUntil  time.Time // zero when no worker holds the run
-	WakeAt      time.Time // zero when no timer is set
+	WakeAt      time.Time // when it wakes up; has passed if the run is claimed
+	WaitSignal  string    // the signal it waits for, if any
 	CodeVersion string    // of the worker that first claimed the run, or of its creator until then
 	CreatedAt   time.Time
 	UpdatedAt   time.Time
@@ -78,6 +86,12 @@ type Entry struct {
 	CompletedAt time.Time
 }
 
+// Wait is what a suspended run waits for: a time or a signal.
+type Wait struct {
+	Until  time.Time // zero if it waits for a signal
+	Signal string
+}
+
 // Claimant is a worker that asks for a run, and what it can work on.
 type Claimant struct {
 	Worker    string
@@ -93,25 +107,40 @@ type Store interface {
 	CreateRun(ctx context.Context, r Run) error
 	// GetRun returns the run, or ErrRunNotFound.
 	GetRun(ctx context.Context, runID string) (*Run, error)
-	// Claim gives one run to the worker, with a new epoch. The run is pending, or
-	// running under a lease that has expired. It returns nil if there is none.
+	// Claim gives one run to the worker, with a new epoch. The run is pending,
+	// running under a lease that has expired, or waiting for something that has
+	// come. It returns nil if there is none.
 	//
 	// The worker must have the run's workflow. A run that has been claimed before
 	// also needs a code version the worker takes. One that has not can go to any
 	// version, and is that version's from then on.
 	Claim(ctx context.Context, c Claimant, lease time.Duration) (*Run, error)
-	// Heartbeat extends the lease, or returns ErrStaleEpoch.
+	// Check returns nil while the epoch's worker may work on the run. Otherwise it
+	// returns ErrCancelled or ErrStaleEpoch, like the methods below.
+	Check(ctx context.Context, runID string, epoch int64) error
+	// Heartbeat extends the lease, or returns ErrStaleEpoch or ErrCancelled.
 	Heartbeat(ctx context.Context, runID string, epoch int64, lease time.Duration) error
 	// Append adds an entry to the journal. It returns ErrStaleEpoch if the
-	// epoch is not the run's current one, and ErrSeqTaken if the seq is used.
+	// epoch is not the run's current one, and ErrSeqTaken if the seq is used. A
+	// cancelled run still takes the entry of the step it was in.
 	Append(ctx context.Context, runID string, epoch int64, e Entry) error
 	// Load returns the journal in seq order.
 	Load(ctx context.Context, runID string) ([]Entry, error)
-	// SetStatus moves the run to a status, or returns ErrStaleEpoch. Any status
-	// but running gives up the lease.
+	// SetStatus hands back or ends a running run, which gives up the lease. It
+	// returns ErrStaleEpoch if the worker doesn't have the run any more, and
+	// ErrCancelled if it was cancelled.
 	SetStatus(ctx context.Context, runID string, epoch int64, s Status, out []byte, errMsg string) error
-	// PutSignal saves a signal for a run. The first one with a name wins.
+	// Suspend gives up a running run until what it waits for has come, which can
+	// be before the call. It returns the same errors as SetStatus.
+	Suspend(ctx context.Context, runID string, epoch int64, w Wait) error
+	// CancelRun ends a run that has not ended, whoever has it. It returns
+	// ErrRunEnded if the run completed or failed, and ErrRunNotFound.
+	CancelRun(ctx context.Context, runID string) error
+	// PutSignal saves a signal for a run. It does nothing if the run already has
+	// it, and returns ErrSignalTaken if it has another payload under that name.
 	PutSignal(ctx context.Context, runID, name string, payload []byte) error
+	// GetSignal returns the payload of a signal, and whether there is one.
+	GetSignal(ctx context.Context, runID, name string) (payload []byte, ok bool, err error)
 	// PutBlob saves data under its SHA-256 hash and returns the hash.
 	PutBlob(ctx context.Context, data []byte) (hash []byte, err error)
 	// GetBlob returns the data saved under the hash.
