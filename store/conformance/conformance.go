@@ -34,6 +34,7 @@ func Run(t *testing.T, open Open) {
 		{"StaleEpochCannotWrite", testStaleEpochCannotWrite},
 		{"ClaimFencesAppends", testClaimFencesAppends},
 		{"Journal", testJournal},
+		{"LatestSnapshot", testLatestSnapshot},
 		{"SeqTaken", testSeqTaken},
 		{"ConcurrentAppends", testConcurrentAppends},
 		{"Signals", testSignals},
@@ -114,7 +115,7 @@ func (f *fixture) get(t *testing.T, id string) *store.Run {
 
 func (f *fixture) load(t *testing.T, id string) []store.Entry {
 	t.Helper()
-	entries, err := f.Load(t.Context(), id)
+	entries, err := f.Load(t.Context(), id, 0)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -395,8 +396,31 @@ func testJournal(t *testing.T, f *fixture) {
 			t.Errorf("got  %+v\nwant %+v", g, w)
 		}
 	}
+	if later, err := f.Load(t.Context(), "r1", 2); err != nil || len(later) != 1 || later[0].Seq != 10 {
+		t.Errorf("after seq 2: %+v, %v", later, err)
+	}
 	if other := f.load(t, "r2"); len(other) != 0 {
 		t.Errorf("another run's journal: %+v", other)
+	}
+}
+
+func testLatestSnapshot(t *testing.T, f *fixture) {
+	f.create(t, "r1")
+	f.create(t, "r2")
+	epoch := f.mustClaim(t, "a").Epoch
+	for seq, kind := range []store.Kind{store.KindStep, store.KindSnapshot, store.KindStep, store.KindSnapshot, store.KindStep} {
+		want := int64(seq / 2 * 2) // The seqs begin at 1, so 2 and 4 are snapshots.
+		got, err := f.LatestSnapshot(t.Context(), "r1")
+		if err != nil || (got == nil) != (want == 0) || (got != nil && (got.Seq != want || got.Kind != store.KindSnapshot)) {
+			t.Errorf("after %d entries: got %+v, %v; want seq %d", seq, got, err, want)
+		}
+		entry := store.Entry{Seq: int64(seq + 1), Kind: kind, Name: "x", Output: []byte("1"), CompletedAt: f.clock.Now()}
+		if err := f.Append(t.Context(), "r1", epoch, entry); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if got, err := f.LatestSnapshot(t.Context(), "r2"); got != nil || err != nil {
+		t.Errorf("another run: got %+v, %v", got, err)
 	}
 }
 

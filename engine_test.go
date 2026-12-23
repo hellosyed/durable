@@ -168,7 +168,7 @@ func TestJournalContents(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	entries, err := s.Load(t.Context(), "r1")
+	entries, err := s.Load(t.Context(), "r1", 0)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -247,7 +247,7 @@ func TestNowIsReplayed(t *testing.T) {
 func waitForEntries(t *testing.T, s durable.Store, n int) {
 	t.Helper()
 	for deadline := time.Now().Add(10 * time.Second); time.Now().Before(deadline); time.Sleep(5 * time.Millisecond) {
-		entries, err := s.Load(t.Context(), "r1")
+		entries, err := s.Load(t.Context(), "r1", 0)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -503,7 +503,7 @@ func TestLostLeaseWritesNothing(t *testing.T) {
 	if other == nil {
 		t.Fatal("the other worker did not get the run")
 	}
-	entries, err := s.Load(t.Context(), "r1")
+	entries, err := s.Load(t.Context(), "r1", 0)
 	if err != nil || len(entries) != 0 {
 		t.Errorf("journal: %+v, %v; want it empty", entries, err)
 	}
@@ -561,7 +561,7 @@ func TestGoSeqOrder(t *testing.T) {
 	if got := strings.Join(finished, ""); got != "cba" {
 		t.Fatalf("finished in order %q, so this shows nothing", got)
 	}
-	entries, err := s.Load(t.Context(), "r1")
+	entries, err := s.Load(t.Context(), "r1", 0)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -645,7 +645,7 @@ func TestRunWaitsForItsSteps(t *testing.T) {
 	if err != nil || out != "done" {
 		t.Fatalf("got %q, %v", out, err)
 	}
-	if entries, err := s.Load(t.Context(), "r1"); err != nil || len(entries) != 1 {
+	if entries, err := s.Load(t.Context(), "r1", 0); err != nil || len(entries) != 1 {
 		t.Errorf("journal when the run ended: %+v, %v", entries, err)
 	}
 }
@@ -676,7 +676,7 @@ func TestShutdownMidBatch(t *testing.T) {
 			stop := work(t, e)
 			waitForEntries(t, s, 1)
 			stop()
-			entries, err := s.Load(t.Context(), "r1")
+			entries, err := s.Load(t.Context(), "r1", 0)
 			if err != nil || len(entries) != 1 || entries[0].Name != "quick" {
 				t.Errorf("journal: %+v, %v", entries, err)
 			}
@@ -719,7 +719,7 @@ func TestLostLeaseMidBatch(t *testing.T) {
 	if other == nil {
 		t.Fatal("the other worker did not get the run")
 	}
-	if entries, err := s.Load(t.Context(), "r1"); err != nil || len(entries) != 0 {
+	if entries, err := s.Load(t.Context(), "r1", 0); err != nil || len(entries) != 0 {
 		t.Errorf("journal: %+v, %v; want it empty", entries, err)
 	}
 	if r, err := s.GetRun(t.Context(), "r1"); err != nil || r.Status != store.StatusRunning || r.Worker != "other" {

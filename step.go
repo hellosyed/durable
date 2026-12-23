@@ -178,9 +178,10 @@ func Now(ctx Context) time.Time {
 func (r *run) runStep(
 	ctx context.Context, entry *store.Entry, cfg stepConfig, fn func(context.Context) ([]byte, error),
 ) error {
+	keyed := r.withKey(ctx, entry.Seq)
 	backoff := cfg.retry.InitialBackoff
 	for attempt := 1; ; attempt++ {
-		out, err := try(ctx, cfg.timeout, fn)
+		out, err := try(keyed, cfg.timeout, fn)
 		if err == nil {
 			entry.Output = out
 			break
@@ -241,6 +242,10 @@ func (r *run) hashInput(name string, cfg stepConfig) []byte {
 	if err != nil {
 		r.abort(fmt.Errorf("encode input of step %q: %w", name, err))
 	}
+	return hash(b)
+}
+
+func hash(b []byte) []byte {
 	sum := sha256.Sum256(b)
 	return sum[:]
 }

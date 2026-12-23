@@ -151,7 +151,7 @@ func show(ctx context.Context, s store.Store, runID string, out io.Writer) error
 	if err != nil {
 		return err
 	}
-	entries, err := s.Load(ctx, runID)
+	entries, err := s.Load(ctx, runID, 0)
 	if err != nil {
 		return err
 	}
@@ -190,6 +190,9 @@ func show(ctx context.Context, s store.Store, runID string, out io.Writer) error
 	row("SEQ", "KIND", "NAME", "CLAIM", "AFTER", "RESULT")
 	for _, e := range entries {
 		result := string(e.Output)
+		if e.BlobHash != nil {
+			result = fmt.Sprintf("in blob %x", e.BlobHash)
+		}
 		if e.Error != "" {
 			result = "error " + e.Error
 		}

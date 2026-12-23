@@ -307,7 +307,7 @@ func TestSuspensionWaitsForSteps(t *testing.T) {
 	}
 	work(t, e)
 	waitForStatus(t, s, store.StatusWaiting)
-	if entries, err := s.Load(t.Context(), "r1"); err != nil || len(entries) != 1 {
+	if entries, err := s.Load(t.Context(), "r1", 0); err != nil || len(entries) != 1 {
 		t.Errorf("journal of the waiting run: %+v, %v", entries, err)
 	}
 	if err := durable.Signal(t.Context(), e, "r1", "go", nil); err != nil {
@@ -364,7 +364,7 @@ func TestCancelAtBoundary(t *testing.T) {
 		if interrupted.Load() || next.Load() {
 			t.Errorf("steps in progress were interrupted: %v; the next step ran: %v", interrupted.Load(), next.Load())
 		}
-		entries, err := s.Load(t.Context(), "r1")
+		entries, err := s.Load(t.Context(), "r1", 0)
 		if err != nil || len(entries) != 2 {
 			t.Errorf("journal: %+v, %v; want the two steps that were in progress", entries, err)
 		}

@@ -124,8 +124,10 @@ type Store interface {
 	// epoch is not the run's current one, and ErrSeqTaken if the seq is used. A
 	// cancelled run still takes the entry of the step it was in.
 	Append(ctx context.Context, runID string, epoch int64, e Entry) error
-	// Load returns the journal in seq order.
-	Load(ctx context.Context, runID string) ([]Entry, error)
+	// Load returns the entries after a seq, in seq order. The first seq is 1.
+	Load(ctx context.Context, runID string, after int64) ([]Entry, error)
+	// LatestSnapshot returns the last entry of KindSnapshot, or nil.
+	LatestSnapshot(ctx context.Context, runID string) (*Entry, error)
 	// SetStatus hands back or ends a running run, which gives up the lease. It
 	// returns ErrStaleEpoch if the worker doesn't have the run any more, and
 	// ErrCancelled if it was cancelled.

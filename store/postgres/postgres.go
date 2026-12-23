@@ -22,7 +22,7 @@ import (
 var schema string
 
 const (
-	schemaVersion = 2
+	schemaVersion = 3
 	// migrationLock keeps two workers from creating the tables at the same time.
 	// The number only has to differ from other users of advisory locks.
 	migrationLock = 0x64757261626c65 // "durable"
@@ -256,11 +256,24 @@ func (s *Store) Append(ctx context.Context, runID string, epoch int64, e store.E
 }
 
 // Load implements store.Store.
-func (s *Store) Load(ctx context.Context, runID string) ([]store.Entry, error) {
+func (s *Store) Load(ctx context.Context, runID string, after int64) ([]store.Entry, error) {
+	return s.entries(ctx, runID, "seq > $2 ORDER BY seq", after)
+}
+
+// LatestSnapshot implements store.Store.
+func (s *Store) LatestSnapshot(ctx context.Context, runID string) (*store.Entry, error) {
+	entries, err := s.entries(ctx, runID, "kind = 'snapshot' ORDER BY seq DESC LIMIT 1")
+	if err != nil || len(entries) == 0 {
+		return nil, err
+	}
+	return &entries[0], nil
+}
+
+func (s *Store) entries(ctx context.Context, runID, where string, args ...any) ([]store.Entry, error) {
 	// Query reports its error through CollectRows.
 	rows, _ := s.pool.Query(ctx, `
 		SELECT seq, kind, name, input_hash, output, blob_hash, error, epoch, completed_at
-		FROM durable.journal WHERE run_id = $1 ORDER BY seq`, runID)
+		FROM durable.journal WHERE run_id = $1 AND `+where, append([]any{runID}, args...)...)
 	entries, err := pgx.CollectRows(rows, func(row pgx.CollectableRow) (store.Entry, error) {
 		var (
 			e      store.Entry

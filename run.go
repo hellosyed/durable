@@ -47,11 +47,12 @@ type run struct {
 	epoch   int64
 	input   []byte
 	wokenAt time.Time // the store says that this time has passed
-	journal map[int64]store.Entry
 
 	// These belong to the workflow's goroutine.
-	seq    int64  // the last seq handed out
-	inStep string // describes the Step whose function is running, if any
+	journal map[int64]store.Entry
+	loaded  bool   // whether journal has been read
+	seq     int64  // the last seq handed out
+	inStep  string // describes the Step whose function is running, if any
 
 	steps sync.WaitGroup // steps started by Go
 
@@ -68,19 +69,6 @@ func newRun(ctx context.Context, e *Engine, claimed *store.Run, log *slog.Logger
 		engine: e, log: log, id: claimed.ID, epoch: claimed.Epoch, input: claimed.Input, wokenAt: claimed.WakeAt,
 		cancel: cancel,
 	}, ctx
-}
-
-// load reads the journal.
-func (r *run) load(ctx context.Context) error {
-	entries, err := r.engine.store.Load(ctx, r.id)
-	if err != nil {
-		return err
-	}
-	r.journal = make(map[int64]store.Entry, len(entries))
-	for _, entry := range entries {
-		r.journal[entry.Seq] = entry
-	}
-	return nil
 }
 
 // keepLease renews the lease until ctx ends. When it finds that another worker
@@ -151,6 +139,14 @@ func (r *run) execute(ctx, worker context.Context, wf erased) (out []byte, err e
 		// The workflow may only have failed because its context ended.
 		return nil, errShutdown
 	}
+	if !r.loaded { // The workflow made no calls, but an earlier attempt may have.
+		if err := r.load(ctx, 0); err != nil {
+			if worker.Err() != nil {
+				return nil, errShutdown
+			}
+			return nil, fmt.Errorf("%w: %w", errJournal, err)
+		}
+	}
 	if entry, ok := r.firstUnused(); ok {
 		return nil, &NonDeterminismError{Seq: entry.Seq, Expected: describe(entry), Got: "no more calls"}
 	}
@@ -207,6 +203,9 @@ func (r *run) next(ctx context.Context, kind store.Kind, name string, inputHash 
 	if ctx.Err() != nil {
 		r.abort(errShutdown)
 	}
+	if !r.loaded {
+		r.mustLoad(ctx, 0)
+	}
 	r.seq++
 	entry, ok := r.journal[r.seq]
 	if !ok {
@@ -217,6 +216,7 @@ func (r *run) next(ctx context.Context, kind store.Kind, name string, inputHash 
 	if entry.Kind != kind || entry.Name != name || !sameInput {
 		r.abort(&NonDeterminismError{Seq: r.seq, Expected: describe(entry), Got: describe(call)})
 	}
+	r.fetch(ctx, &entry)
 	return r.seq, &entry
 }
 
@@ -235,6 +235,13 @@ func (r *run) save(ctx context.Context, entry store.Entry) error {
 	// The work is done, so save it even if the worker is stopping.
 	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), saveTimeout)
 	defer cancel()
+	if len(entry.Output) > maxInline {
+		sum, err := r.engine.store.PutBlob(ctx, entry.Output)
+		if err != nil {
+			return fmt.Errorf("%w: %w", errJournal, err)
+		}
+		entry.Output, entry.BlobHash = nil, sum
+	}
 	if err := r.engine.store.Append(ctx, r.id, r.epoch, entry); err != nil {
 		return fmt.Errorf("%w: %w", errJournal, err)
 	}

@@ -72,13 +72,10 @@ func Await[T any](ctx Context, signal string) (T, error) {
 	seq, entry := r.next(ctx, store.KindAwait, signal, nil)
 	if entry == nil {
 		payload, ok, err := r.engine.store.GetSignal(ctx, r.id, signal)
-		switch {
-		case ctx.Err() != nil:
-			r.checkFailure() // The lease may have been lost.
-			r.abort(errShutdown)
-		case err != nil:
-			r.abort(fmt.Errorf("%w: %w", errJournal, err))
-		case !ok:
+		if err != nil {
+			r.storeFailed(ctx, err)
+		}
+		if !ok {
 			// It may arrive before the run is suspended. The store then gives out
 			// the run at once.
 			r.stop(&suspension{store.Wait{Signal: signal}})
@@ -138,11 +135,8 @@ func (r *run) checkOwned(ctx context.Context) {
 		r.stop(errCancel)
 	case errors.Is(err, store.ErrStaleEpoch):
 		r.abort(fmt.Errorf("%w: %w", errLease, err))
-	case ctx.Err() != nil:
-		r.checkFailure() // The lease may have been lost.
-		r.abort(errShutdown)
 	default:
-		r.abort(fmt.Errorf("%w: %w", errJournal, err))
+		r.storeFailed(ctx, err)
 	}
 }
 

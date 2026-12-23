@@ -241,16 +241,7 @@ func (e *Engine) execute(ctx context.Context, claimed *store.Run, claimedAt time
 	release := func() { stopKeeper(); keeper.Wait() }
 	defer release()
 
-	var out []byte
-	err := r.load(rctx)
-	switch {
-	case err == nil:
-		out, err = r.execute(rctx, ctx, wf)
-	case ctx.Err() != nil:
-		err = errShutdown
-	default:
-		err = fmt.Errorf("%w: %w", errJournal, err)
-	}
+	out, err := r.execute(rctx, ctx, wf)
 	release() // Once the outcome is saved there is no lease to renew.
 
 	// The worker's ctx may have ended by now, but the outcome still counts.

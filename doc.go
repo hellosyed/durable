@@ -9,7 +9,8 @@
 //
 // A step whose result is in the journal never runs again. A step that ran but
 // crashed before its result was saved does run again, so its effects can happen
-// twice. Make them safe to repeat.
+// twice. Make them safe to repeat, for example with
+// IdempotencyKey.
 //
 // # Workflow code must be deterministic
 //

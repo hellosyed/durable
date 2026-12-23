@@ -28,6 +28,7 @@ CREATE TABLE durable.journal (
   completed_at TIMESTAMPTZ NOT NULL,
   PRIMARY KEY (run_id, seq)
 );
+CREATE INDEX journal_snapshots ON durable.journal (run_id, seq) WHERE kind = 'snapshot';
 CREATE TABLE durable.signals (
   run_id      TEXT NOT NULL REFERENCES durable.runs(id),
   name        TEXT NOT NULL,

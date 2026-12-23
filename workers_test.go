@@ -102,7 +102,7 @@ func TestZombieWorker(t *testing.T) {
 		if out, err := result[string](t, b); err != nil || out != "ab" {
 			t.Fatalf("got %q, %v; want a's first step and b's second", out, err)
 		}
-		before, err := bStore.Load(t.Context(), "r1")
+		before, err := bStore.Load(t.Context(), "r1", 0)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -112,7 +112,7 @@ func TestZombieWorker(t *testing.T) {
 			t.Errorf("a's append after it woke up: %v, want ErrStaleEpoch", err)
 		}
 		stopA()
-		after, err := bStore.Load(t.Context(), "r1")
+		after, err := bStore.Load(t.Context(), "r1", 0)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -297,7 +297,7 @@ func TestLosingTheLeaseStopsTheRun(t *testing.T) {
 				t.Error("the step was not told to stop")
 			}
 			stop()
-			if entries, err := s.Load(t.Context(), "r1"); err != nil || len(entries) != 0 || wentOn.Load() {
+			if entries, err := s.Load(t.Context(), "r1", 0); err != nil || len(entries) != 0 || wentOn.Load() {
 				t.Errorf("journal: %+v, %v; workflow went on: %v", entries, err, wentOn.Load())
 			}
 		})

@@ -19,7 +19,7 @@ import (
 
 // An op is one part of a random workflow.
 type op struct {
-	kind string // step, fail, batch, now, sleep or await
+	kind string // step, fail, batch, now, sleep, await or snapshot
 	size int    // of a batch
 }
 
@@ -78,7 +78,7 @@ func TestRandomWorkflowsSurviveCrashes(t *testing.T) {
 	rapid.Check(t, func(t *rapid.T) {
 		program := rapid.SliceOfN(rapid.Custom(func(t *rapid.T) op {
 			return op{
-				kind: rapid.SampledFrom([]string{"step", "fail", "batch", "now", "sleep", "await"}).Draw(t, "kind"),
+				kind: rapid.SampledFrom([]string{"step", "fail", "batch", "now", "sleep", "await", "snapshot"}).Draw(t, "kind"),
 				size: rapid.IntRange(1, 4).Draw(t, "size"),
 			}
 		}), 1, 8).Draw(t, "program")
@@ -152,7 +152,7 @@ type programRun struct {
 }
 
 func (w *programRun) loadJournal() []store.Entry {
-	entries, err := w.db.Load(context.Background(), "r1")
+	entries, err := w.db.Load(context.Background(), "r1", 0)
 	if err != nil {
 		w.t.Fatal(err)
 	}
@@ -177,16 +177,26 @@ func (w *programRun) step(name string, fails bool) (string, func(context.Context
 	}, WithRetry(RetryPolicy{MaxAttempts: 1})
 }
 
+type programState struct {
+	Next int
+	Out  []string
+	Last time.Time
+}
+
 func (w *programRun) workflow(ctx Context, _ int) ([]string, error) {
-	var out []string
+	s, _, err := LatestSnapshot[programState](ctx)
+	if err != nil {
+		return nil, err
+	}
+	out, last := s.Out, s.Last
 	add := func(s string, err error) {
 		if err != nil {
 			s = err.Error()
 		}
 		out = append(out, s)
 	}
-	var last time.Time
-	for i, o := range w.program {
+	for i := s.Next; i < len(w.program); i++ {
+		o := w.program[i]
 		name := fmt.Sprintf("%s %d", o.kind, i)
 		switch o.kind {
 		case "step", "fail":
@@ -209,6 +219,10 @@ func (w *programRun) workflow(ctx Context, _ int) ([]string, error) {
 			add("slept", Sleep(ctx, time.Duration(o.size)*time.Minute))
 		case "await":
 			add(Await[string](ctx, name))
+		case "snapshot":
+			if err := Snapshot(ctx, programState{Next: i + 1, Out: out, Last: last}); err != nil {
+				return nil, err
+			}
 		}
 	}
 	return out, nil
@@ -236,6 +250,8 @@ func (w *programRun) check(e *Engine) {
 			for j := range o.size {
 				step(fmt.Sprintf("%s.%d", name, j), j == 2)
 			}
+		case "snapshot":
+			seq++
 		default:
 			seq++
 			want = append(want, map[string]string{"now": "time goes on: true", "sleep": "slept", "await": name}[o.kind])

@@ -25,7 +25,7 @@ import (
 var schema string
 
 // schemaVersion is saved in the file's user_version.
-const schemaVersion = 2
+const schemaVersion = 3
 
 // Store is a store.Store in a SQLite file.
 type Store struct {
@@ -253,15 +253,29 @@ func (s *Store) Append(ctx context.Context, runID string, epoch int64, e store.E
 }
 
 // Load implements store.Store.
-func (s *Store) Load(ctx context.Context, runID string) (_ []store.Entry, err error) {
+func (s *Store) Load(ctx context.Context, runID string, after int64) ([]store.Entry, error) {
+	return s.entries(ctx, runID, "seq > ? ORDER BY seq", after)
+}
+
+// LatestSnapshot implements store.Store.
+func (s *Store) LatestSnapshot(ctx context.Context, runID string) (*store.Entry, error) {
+	entries, err := s.entries(ctx, runID, "kind = 'snapshot' ORDER BY seq DESC LIMIT 1")
+	if err != nil || len(entries) == 0 {
+		return nil, err
+	}
+	return &entries[0], nil
+}
+
+func (s *Store) entries(ctx context.Context, runID, where string, args ...any) (_ []store.Entry, err error) {
 	defer func() {
 		if err != nil {
 			err = fmt.Errorf("sqlite: load run %s: %w", runID, err)
 		}
 	}()
+	//nolint:gosec // The condition is one of the constants above.
 	rows, err := s.db.QueryContext(ctx, `
 		SELECT seq, kind, name, input_hash, output, blob_hash, error, epoch, completed_at
-		FROM journal WHERE run_id = ? ORDER BY seq`, runID)
+		FROM journal WHERE run_id = ? AND `+where, append([]any{runID}, args...)...)
 	if err != nil {
 		return nil, err
 	}

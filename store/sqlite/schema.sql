@@ -30,6 +30,7 @@ CREATE TABLE journal (
   completed_at INTEGER NOT NULL,
   PRIMARY KEY (run_id, seq)
 );
+CREATE INDEX journal_snapshots ON journal (run_id, seq) WHERE kind = 'snapshot';
 CREATE TABLE signals (
   run_id      TEXT NOT NULL REFERENCES runs(id),
   name        TEXT NOT NULL,
