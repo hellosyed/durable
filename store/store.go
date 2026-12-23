@@ -107,6 +107,9 @@ type Store interface {
 	CreateRun(ctx context.Context, r Run) error
 	// GetRun returns the run, or ErrRunNotFound.
 	GetRun(ctx context.Context, runID string) (*Run, error)
+	// ListRuns returns the newest runs, at most limit of them, without their input
+	// and output.
+	ListRuns(ctx context.Context, limit int) ([]Run, error)
 	// Claim gives one run to the worker, with a new epoch. The run is pending,
 	// running under a lease that has expired, or waiting for something that has
 	// come. It returns nil if there is none.

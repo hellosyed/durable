@@ -7,6 +7,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"slices"
 	"sync"
 	"testing"
 	"time"
@@ -25,6 +26,7 @@ func Run(t *testing.T, open Open) {
 		run  func(*testing.T, *fixture)
 	}{
 		{"CreateRun", testCreateRun},
+		{"ListRuns", testListRuns},
 		{"ClaimAndLeaseExpiry", testClaimAndLeaseExpiry},
 		{"ClaimOrder", testClaimOrder},
 		{"ClaimFilter", testClaimFilter},
@@ -136,6 +138,33 @@ func testCreateRun(t *testing.T, f *fixture) {
 	if r.Workflow != "wf" || string(r.Input) != "first" || r.CodeVersion != "v1" || r.Status != store.StatusPending ||
 		r.Epoch != 0 || !r.LeaseUntil.IsZero() || !r.CreatedAt.Equal(f.clock.Now()) {
 		t.Errorf("got %+v", r)
+	}
+}
+
+func testListRuns(t *testing.T, f *fixture) {
+	for _, id := range []string{"a", "c", "b"} {
+		f.create(t, id)
+		f.clock.advance(time.Second)
+	}
+	r := f.mustClaim(t, "w")
+	if err := f.Suspend(t.Context(), r.ID, r.Epoch, store.Wait{Signal: "go"}); err != nil {
+		t.Fatal(err)
+	}
+	for limit, want := range map[int][]string{10: {"b", "c", "a"}, 2: {"b", "c"}} {
+		runs, err := f.ListRuns(t.Context(), limit)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var got []string
+		for _, r := range runs {
+			got = append(got, r.ID)
+			if r.Input != nil || r.Workflow != "wf" || (r.ID == "a") != (r.WaitSignal == "go") {
+				t.Errorf("run: %+v", r)
+			}
+		}
+		if !slices.Equal(got, want) {
+			t.Errorf("limit %d: got %s, want %s", limit, got, want)
+		}
 	}
 }
 

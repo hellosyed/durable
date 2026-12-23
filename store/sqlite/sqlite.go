@@ -13,6 +13,7 @@ import (
 	"fmt"
 	"net/url"
 	"path/filepath"
+	"strings"
 	"time"
 
 	"modernc.org/sqlite"
@@ -129,7 +130,7 @@ func (s *Store) CreateRun(ctx context.Context, r store.Run) error {
 const runColumns = `id, workflow, status, input, output, error, worker, epoch,
 	lease_until, wake_at, wait_signal, code_version, created_at, updated_at`
 
-func scanRun(row *sql.Row) (*store.Run, error) {
+func scanRun(row interface{ Scan(dest ...any) error }) (*store.Run, error) {
 	var (
 		r                 store.Run
 		errMsg, worker    sql.NullString
@@ -158,6 +159,31 @@ func (s *Store) GetRun(ctx context.Context, runID string) (*store.Run, error) {
 		return nil, fmt.Errorf("sqlite: get run %s: %w", runID, err)
 	}
 	return r, nil
+}
+
+// ListRuns implements store.Store.
+func (s *Store) ListRuns(ctx context.Context, limit int) (_ []store.Run, err error) {
+	defer func() {
+		if err != nil {
+			err = fmt.Errorf("sqlite: list runs: %w", err)
+		}
+	}()
+	columns := strings.Replace(runColumns, "input, output", "NULL, NULL", 1)
+	rows, err := s.db.QueryContext(ctx, //nolint:gosec // The columns are constants.
+		"SELECT "+columns+" FROM runs ORDER BY created_at DESC, id DESC LIMIT ?", limit)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = rows.Close() }()
+	var runs []store.Run
+	for rows.Next() {
+		r, err := scanRun(rows)
+		if err != nil {
+			return nil, err
+		}
+		runs = append(runs, *r)
+	}
+	return runs, rows.Err()
 }
 
 // Claim implements store.Store. It takes the oldest run that will do.

@@ -9,6 +9,7 @@ import (
 	_ "embed"
 	"errors"
 	"fmt"
+	"strings"
 	"time"
 
 	"github.com/jackc/pgx/v5"
@@ -157,6 +158,22 @@ func (s *Store) GetRun(ctx context.Context, runID string) (*store.Run, error) {
 		return nil, fmt.Errorf("postgres: get run %s: %w", runID, err)
 	}
 	return r, nil
+}
+
+// ListRuns implements store.Store.
+func (s *Store) ListRuns(ctx context.Context, limit int) ([]store.Run, error) {
+	columns := strings.Replace(runColumns, "input, output", "NULL::bytea, NULL::bytea", 1)
+	// Query reports its error through CollectRows.
+	rows, _ := s.pool.Query(ctx,
+		"SELECT "+columns+" FROM durable.runs ORDER BY created_at DESC, id DESC LIMIT $1", limit)
+	runs, err := pgx.CollectRows(rows, func(row pgx.CollectableRow) (store.Run, error) {
+		r, err := scanRun(row)
+		return orZero(r), err
+	})
+	if err != nil {
+		return nil, fmt.Errorf("postgres: list runs: %w", err)
+	}
+	return runs, nil
 }
 
 // Claim implements store.Store. It takes the oldest run that will do and that no

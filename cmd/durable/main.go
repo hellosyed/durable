@@ -27,6 +27,7 @@ import (
 const usage = `Usage: durable [-db file|url] <command>
 
 Commands:
+  runs ls                        list the newest 50 runs
   runs show <run>                print a run and each entry of its journal
   signal <run> <name> [json]     send a signal, with null as the default payload
   approve <run> <call>           let an agent's tool call run
@@ -84,6 +85,8 @@ func parse(args []string) (command, error) {
 		}
 	}
 	switch {
+	case name == "runs" && id == "ls" && count == 2:
+		return list, nil
 	case name == "runs" && id == "show" && count == 3:
 		return func(ctx context.Context, s store.Store, out io.Writer) error { return show(ctx, s, what, out) }, nil
 	case name == "signal" && (count == 3 || count == 4):
@@ -146,6 +149,53 @@ func open(ctx context.Context, db string) (closingStore, error) {
 	return sqlite.Open(ctx, db)
 }
 
+// table lines up rows of cells.
+type table struct{ w *tabwriter.Writer }
+
+func newTable(out io.Writer) table { return table{tabwriter.NewWriter(out, 0, 0, 2, ' ', 0)} }
+
+func (t table) row(cells ...string) {
+	for i, c := range cells {
+		cells[i] = printable(c)
+	}
+	_, _ = fmt.Fprintln(t.w, strings.Join(cells, "\t")) // Flush returns the error.
+}
+
+func list(ctx context.Context, s store.Store, out io.Writer) error {
+	runs, err := s.ListRuns(ctx, 50)
+	if err != nil {
+		return err
+	}
+	t := newTable(out)
+	t.row("RUN", "WORKFLOW", "STATUS", "CREATED", "WAITS FOR")
+	for _, r := range runs {
+		t.row(r.ID, r.Workflow, string(r.Status), r.CreatedAt.Format(time.RFC3339), waitsFor(r))
+	}
+	return t.w.Flush()
+}
+
+func waitsFor(r store.Run) string {
+	switch {
+	case r.Status != store.StatusWaiting:
+		return ""
+	case r.WaitSignal != "":
+		return "signal " + r.WaitSignal
+	}
+	return r.WakeAt.Format(time.RFC3339)
+}
+
+// origin says what the entry was to the last claim of the run: a call that it
+// made, one that it got from the journal, or one that a snapshot stands for.
+func origin(e store.Entry, r *store.Run, snapshot int64) string {
+	switch {
+	case e.Epoch == r.Epoch:
+		return "executed"
+	case e.Seq <= snapshot:
+		return "in snapshot"
+	}
+	return "replayed"
+}
+
 func show(ctx context.Context, s store.Store, runID string, out io.Writer) error {
 	r, err := s.GetRun(ctx, runID)
 	if err != nil {
@@ -156,22 +206,20 @@ func show(ctx context.Context, s store.Store, runID string, out io.Writer) error
 		return err
 	}
 
-	w := tabwriter.NewWriter(out, 0, 0, 2, ' ', 0)
-	row := func(cells ...string) {
-		for i, c := range cells {
-			cells[i] = printable(c)
+	var snapshot int64
+	for _, e := range entries {
+		if e.Kind == store.KindSnapshot && e.Epoch < r.Epoch {
+			snapshot = e.Seq
 		}
-		_, _ = fmt.Fprintln(w, strings.Join(cells, "\t")) // Flush returns the error.
 	}
+
+	t := newTable(out)
+	row, w := t.row, t.w
 	row("Run", r.ID)
 	row("Workflow", r.Workflow)
 	row("Status", string(r.Status))
-	if r.Status == store.StatusWaiting {
-		if r.WaitSignal != "" {
-			row("Waits for", "signal "+r.WaitSignal)
-		} else {
-			row("Waits for", r.WakeAt.Format(time.RFC3339))
-		}
+	if w := waitsFor(*r); w != "" {
+		row("Waits for", w)
 	}
 	row("Claims", strconv.FormatInt(r.Epoch, 10))
 	row("Created", r.CreatedAt.Format(time.RFC3339))
@@ -187,7 +235,7 @@ func show(ctx context.Context, s store.Store, runID string, out io.Writer) error
 	}
 
 	_, _ = fmt.Fprintln(w)
-	row("SEQ", "KIND", "NAME", "CLAIM", "AFTER", "RESULT")
+	row("SEQ", "KIND", "NAME", "CLAIM", "LAST CLAIM", "AFTER", "RESULT")
 	for _, e := range entries {
 		result := string(e.Output)
 		if e.BlobHash != nil {
@@ -196,7 +244,7 @@ func show(ctx context.Context, s store.Store, runID string, out io.Writer) error
 		if e.Error != "" {
 			result = "error " + e.Error
 		}
-		row(strconv.FormatInt(e.Seq, 10), string(e.Kind), e.Name, strconv.FormatInt(e.Epoch, 10),
+		row(strconv.FormatInt(e.Seq, 10), string(e.Kind), e.Name, strconv.FormatInt(e.Epoch, 10), origin(e, r, snapshot),
 			e.CompletedAt.Sub(r.CreatedAt).Round(time.Millisecond).String(), result)
 	}
 	return w.Flush()

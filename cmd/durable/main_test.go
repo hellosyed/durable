@@ -39,6 +39,22 @@ func TestRunsShow(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
+	// A second claim, which found a snapshot.
+	if err := s.Append(ctx, "r1", r.Epoch, store.Entry{Seq: 3, Kind: store.KindSnapshot, Name: "snapshot", BlobHash: []byte{0xab}, CompletedAt: now.Add(3 * time.Second)}); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Append(ctx, "r1", r.Epoch, store.Entry{Seq: 4, Kind: store.KindNow, Name: "now", Output: []byte("0"), CompletedAt: now.Add(4 * time.Second)}); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.SetStatus(ctx, "r1", r.Epoch, store.StatusPending, nil, ""); err != nil {
+		t.Fatal(err)
+	}
+	if r, err = s.Claim(ctx, store.Claimant{Worker: "w", Workflows: []string{"agent"}}, time.Minute); err != nil || r == nil {
+		t.Fatalf("claim: %+v, %v", r, err)
+	}
+	if err := s.Append(ctx, "r1", r.Epoch, store.Entry{Seq: 5, Kind: store.KindStep, Name: "last", Output: []byte("5"), CompletedAt: now.Add(5 * time.Second)}); err != nil {
+		t.Fatal(err)
+	}
 	if err := s.SetStatus(ctx, "r1", r.Epoch, store.StatusCompleted, []byte(`"done"`), ""); err != nil {
 		t.Fatal(err)
 	}
@@ -53,14 +69,17 @@ func TestRunsShow(t *testing.T) {
 	want := `Run       r1
 Workflow  agent
 Status    completed
-Claims    1
+Claims    2
 Created   2026-01-02T03:04:05Z
 Input     {"a":1}
 Output    "done"
 
-SEQ  KIND  NAME            CLAIM  AFTER  RESULT
-1    step  model           1      1s     "` + strings.Repeat("x", 78) + `…
-2    step  tool:` + "\uFFFD" + `[31mevil  1      2s     error {"message":"no"}
+SEQ  KIND      NAME            CLAIM  LAST CLAIM   AFTER  RESULT
+1    step      model           1      in snapshot  1s     "` + strings.Repeat("x", 78) + `…
+2    step      tool:` + "\uFFFD" + `[31mevil  1      in snapshot  2s     error {"message":"no"}
+3    snapshot  snapshot        1      in snapshot  3s     in blob ab
+4    now       now             1      replayed     4s     0
+5    step      last            2      executed     5s     5
 `
 	if out.String() != want {
 		t.Errorf("got:\n%s\nwant:\n%s", out.String(), want)
@@ -140,6 +159,7 @@ func TestSignalApproveRejectCancel(t *testing.T) {
 		signal string
 		saved  string
 	}{
+		{args: []string{"runs", "ls"}, out: "signal approve:c1"},
 		{args: []string{"runs", "show", "r1"}, out: "Waits for  signal approve:c1"},
 		{args: []string{"signal", "r1", "go"}, out: `waiting for "approve:c1"`, signal: "go", saved: "null"},
 		{args: []string{"signal", "r1", "data", `{"a": 1}`}, out: "Sent", signal: "data", saved: `{"a":1}`},
