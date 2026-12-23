@@ -22,3 +22,8 @@ coverage.*
 go.work
 go.work.sum
 testdata/rapid/
+
+# Databases of the examples
+*.db
+*.db-shm
+*.db-wal
