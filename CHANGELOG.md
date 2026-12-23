@@ -16,6 +16,7 @@ Notable changes are listed here, in the style of [Keep a Changelog](https://keep
 - `Sleep`, `Await`, `Signal` and `Cancel`. A waiting run needs no worker.
 - Approval of tool calls in `agentrun`.
 - `durable signal`, `approve`, `reject` and `cancel`.
+- `Snapshot` and `LatestSnapshot`, blobs for large outputs, and `IdempotencyKey`.
 - `durable runs show`, which prints a run's journal.
 - A torture test that puts agent runs through random crashes.
 - Failpoints, and tests that crash a real process at each of them.

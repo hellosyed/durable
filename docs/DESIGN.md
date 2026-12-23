@@ -79,6 +79,26 @@ A run that nobody has begun fits any version, and belongs to the version that cl
 - **A signal is a value with a name, and is sent once.** Sending it again does nothing, which makes it safe to retry. Another payload under the same name is an error, so a rejection can't be overruled by a late approval without anybody noticing. For a series of messages, put a number in the name.
 - **A payload of the wrong type is an error for the workflow**, not the end of the run, because it comes from outside. A replay gives the same error.
 
+### Snapshots
+
+`Snapshot` is a journaled call like the others, so it has a seq. `LatestSnapshot` finds the last one and sets the counter to its seq, and only the entries after it are read. It takes no seq itself, because the first attempt, which finds none, must count the same as the later ones. That is also why it has to come first.
+
+The journal is read at the workflow's first call and not before, since only then is it clear where to begin.
+
+`Snapshot` waits for the steps started by `Go`. Otherwise a crash could leave a gap before the snapshot that no later attempt fills.
+
+Old entries are kept. They are the record of the run, and a workflow without `LatestSnapshot` still needs them.
+
+### Large outputs
+
+An output over 64 KB is saved under its SHA-256 hash in `blobs`, before the entry that points to it. A crash between the two leaves a blob that nothing uses, and the next attempt most likely needs the same one. A blob is read when the replay gets to its entry.
+
+### Idempotency keys
+
+The key is `<run id>/<seq>`, in the context that a step's function gets. A step keeps its seq across attempts and replays, so it keeps its key. `IdempotencyKey` takes a plain `context.Context`, because code deep inside a step, such as a tool, has nothing else. Outside a step the key is empty.
+
+Two databases can have a run with the same id, and then their keys are the same too. If both call the same service, put something about the database in the run id.
+
 ### Cancelling
 
 `Cancel` makes the run `cancelled` in the store at once, whoever has it. The worker finds out at the workflow's next journaled call, which checks the row before it does any work. That is one small read for each new step, next to a write that has to reach the disk. It also stops a worker that has lost the run from starting another step.
@@ -106,6 +126,7 @@ In SQLite that is all, because it has one writer at a time. In Postgres, a claim
 - **Tools marked Exclusive don't use `Go`.** harness promises that they never overlap with anything. The Safe calls of a turn run together with `Go`, then the Exclusive ones run one at a time with `Step`. That is harness's own order. The seqs follow it, so they can differ from the order of the calls in the reply. The model still gets the results in call order.
 - **A tool stopped by a shutdown has no result.** harness turns every tool failure into a result for the model. Here, if the tool failed and the worker is stopping, nothing is journaled and the next worker makes the call again. A tool's own timeout is still a result.
 - **Calls that need approval wait one by one**, after the others of the turn have run. The decision is a signal named `approve:<call id>`. If a model uses an id twice, the second wait gets another name, so that one approval never covers two calls. A decision that can't be read counts as a rejection.
+- **A snapshot is taken every 5 turns**, not every turn. Each one holds the whole conversation, so a snapshot per turn would let the journal grow with the square of the run's length, to save the replay of a few entries. It holds the state before the results of the tools and those results, from which `core.Next` gives the next effect again. So effects need no format of their own.
 - **Model calls have one layer of retries**, harness's. It knows which errors may go away and counts the tokens of failed attempts.
 - **A run that reaches a limit completes**, with the limit in `Result.Reason`. A failed run has no output, only the text of its error, so its transcript would be left in the journal alone. That is what happens when a model call runs out of retries, so set `Deps.Retry` high enough to outlast an outage.
 - **Replayed events are marked.** An observer gets the events of journaled steps with `Replayed` set, and a reply as whole texts.
@@ -147,5 +168,5 @@ A property test makes up workflows out of steps, failing steps, batches, sleeps 
 - **Workers poll** for runs every 50 ms when they have nothing to do. In SQLite each poll takes the write lock for a moment.
 - **A step that ignores its context can't be stopped.** Go has no way to end a goroutine from outside.
 - **Attempts are counted in memory.** A crash during a step's retries starts the count again.
-- **Large outputs are stored in the journal row.** The `blobs` table is there but the engine doesn't use it yet.
+- **Nothing is ever deleted**: no old runs, no unused blobs.
 - **Go 1.26 is the minimum**, because the SQLite driver needs it.

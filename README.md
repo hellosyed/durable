@@ -2,14 +2,14 @@
 
 A small durable execution engine for Go: it journals every step, so a run survives `kill -9` and resumes without redoing finished work.
 
-> **Status: early development.** The journal, replay, parallel steps, the agent driver, waiting for timers, signals and approvals, many workers, and the SQLite and Postgres stores work and are tested against real crashes. The rest is [on the way](#what-works-today), and the API can still change.
+> **Status: early development.** The journal, replay, parallel steps, the agent driver, waiting for timers, signals and approvals, snapshots, many workers, and the SQLite and Postgres stores work and are tested against real crashes. The rest is [on the way](#what-works-today), and the API can still change.
 
 It is a library, not a server. You write a function as a sequence of steps, and durable saves each step's result to a database before your code sees it. If the process dies, the next one runs the function again, gets the finished steps from the journal, and carries on from the first unfinished one.
 
 ## What it guarantees
 
 - **A step whose result was saved never runs again.** That holds for failures too: a step that used up its retries returns the same error on every replay.
-- **A step can run more than once.** If the process dies after a step did its work and before the result was saved, the step runs again. Steps are *at least once*, not exactly once, so make their effects safe to repeat.
+- **A step can run more than once.** If the process dies after a step did its work and before the result was saved, the step runs again. Steps are *at least once*, not exactly once, so make their effects safe to repeat. `durable.IdempotencyKey(ctx)` gives each step a key that stays the same, for services that take one.
 - **A step never gets another step's result.** If the code no longer matches the journal, the run stops with a `NonDeterminismError` that says where.
 - **One worker writes at a time.** Each claim on a run gets a new epoch, and every write checks it. A worker that lost the run can't change it, though the step it was in may still finish its outside effects.
 
@@ -110,6 +110,23 @@ durable.Cancel(ctx, engine, "order-42")
 
 A signal is sent once under each name. Cancelling lets the step in progress finish and stops the run at its next one, and `Result` then returns `ErrCancelled`.
 
+## Long runs
+
+A replay reads the whole journal. In a long run, save the state now and then, and begin there:
+
+```go
+state, _, err := durable.LatestSnapshot[State](ctx) // first call; the zero State if there is none
+for state.Next < len(items) {
+	// ... steps for items[state.Next], then:
+	state.Next++
+	err = durable.Snapshot(ctx, state)
+}
+```
+
+The state must already point at what comes *after* the snapshot, or the run repeats a call that isn't in the journal and fails with a `NonDeterminismError`.
+
+Outputs over 64 KB go to a table of their own, so the journal stays small.
+
 ## Durable agents
 
 The `agentrun` package runs the agent loop of [harness](https://github.com/syedshariq-a/harness). Each model call and each tool call is a step, so a long run survives a crash without paying for its finished model calls again:
@@ -126,7 +143,7 @@ durable.Start(ctx, engine, "agent", "run-1", agentrun.Input{
 result, err := durable.Result[*agentrun.Result](ctx, engine, "run-1")
 ```
 
-A model call that was in progress during a crash is made again, which costs tokens but is safe. A tool that was in progress also runs again, so **a tool with side effects has to be safe to repeat**.
+A model call that was in progress during a crash is made again, which costs tokens but is safe. A tool that was in progress also runs again, so **a tool with side effects has to be safe to repeat**. Its context has an idempotency key: `durable.IdempotencyKey(ctx)`.
 
 ### Approvals
 
@@ -173,7 +190,7 @@ Results go through `encoding/json`, so a step's result type has to survive that.
 - [x] Parallel steps, the agent driver and `durable runs show`
 - [x] Many workers with leases, code versions, and a Postgres store
 - [x] `Sleep`, waiting for signals, approvals and cancellation
-- [ ] Snapshots, large outputs and idempotency keys for steps
+- [x] Snapshots, large outputs and idempotency keys for steps
 - [ ] More of the command line tool, and benchmarks
 
 ## Working on it
