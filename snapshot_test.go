@@ -7,6 +7,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/syedshariq-a/durable"
 	"github.com/syedshariq-a/durable/store"
@@ -282,5 +283,32 @@ func TestIdempotencyKeyStable(t *testing.T) {
 	}
 	if got := strings.Join(keys["other"], " "); got != "r1/1" {
 		t.Errorf("key of the other step: %s", got)
+	}
+}
+
+// A gap before a snapshot would never be filled, because later attempts begin
+// after it.
+func TestSnapshotWaitsForSteps(t *testing.T) {
+	t.Parallel()
+	s := openStore(t)
+	finished := make(chan struct{})
+	out, err := runOnce(t, s, func(ctx durable.Context, _ string) (bool, error) {
+		durable.Go(ctx, "slow", func(context.Context) (int, error) {
+			time.Sleep(50 * time.Millisecond)
+			close(finished)
+			return 1, nil
+		})
+		if err := durable.Snapshot(ctx, "state"); err != nil {
+			return false, err
+		}
+		select {
+		case <-finished:
+			return true, nil
+		default:
+			return false, nil
+		}
+	})
+	if err != nil || !out {
+		t.Errorf("the step had finished: %v, %v", out, err)
 	}
 }

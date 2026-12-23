@@ -2,6 +2,7 @@ package agentrun_test
 
 import (
 	"context"
+	"database/sql"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -476,5 +477,73 @@ func TestToolKeyAndLargeResult(t *testing.T) {
 	entries, err := s.Load(t.Context(), "r1", 0)
 	if err != nil || len(entries) != 3 || entries[1].BlobHash == nil || entries[1].Output != nil {
 		t.Errorf("journal: %d entries, %v", len(entries), err)
+	}
+}
+
+// An approval from before a snapshot must not count for a later call that has the
+// same id, also on a worker that begins at the snapshot.
+func TestApprovalIsNotReusedAfterSnapshot(t *testing.T) {
+	t.Parallel()
+	path := filepath.Join(t.TempDir(), "durable.db")
+	s, err := sqlite.Open(t.Context(), path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = s.Close() })
+	var wrote atomic.Int32
+	tools, err := tool.NewRegistry(
+		tool.New("read", "", func(context.Context, none) (string, error) { return "", nil }, tool.WithConcurrency(tool.Safe)),
+		tool.New("write", "", func(context.Context, none) (string, error) { wrote.Add(1); return "", nil }),
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	d := agentrun.Deps{
+		Provider: fake.New(calls("write"), calls("read"), calls("read"), calls("read"), calls("read"), calls("write"), fake.Say("done")),
+		Tools:    tools, RequireApproval: func(c provider.ToolCall) bool { return c.Name == "write" },
+	}
+	// waiting returns once a run claimed at least n times waits for the signal.
+	waiting := func(signal string, n int64) {
+		t.Helper()
+		for deadline := time.Now().Add(20 * time.Second); ; time.Sleep(time.Millisecond) {
+			r, err := s.GetRun(t.Context(), "r1")
+			if err != nil || time.Now().After(deadline) || r.Status.Terminal() {
+				t.Fatalf("waiting for %s: %+v, %v", signal, r, err)
+			}
+			if r.WaitSignal == signal && r.Epoch >= n {
+				return
+			}
+		}
+	}
+	e, stop := start(t, s, d, core.Config{})
+	waiting("approve:write0", 1)
+	if err := agentrun.Approve(t.Context(), e, "r1", "write0"); err != nil {
+		t.Fatal(err)
+	}
+	waiting("approve:write0#2", 2)
+	stop()
+
+	r, err := s.GetRun(t.Context(), "r1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if entry, err := s.LatestSnapshot(t.Context(), "r1"); err != nil || entry == nil {
+		t.Fatalf("no snapshot: %v", err)
+	}
+	// Another worker gets the run without the signal, as after a crash. Only a
+	// database can do that to a waiting run, so change it there.
+	db, err := sql.Open("sqlite", path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = db.Close() }()
+	if _, err := db.ExecContext(t.Context(), "UPDATE runs SET status = 'pending', wait_signal = NULL"); err != nil {
+		t.Fatal(err)
+	}
+	_, stop = start(t, s, d, core.Config{})
+	waiting("approve:write0#2", r.Epoch+1)
+	stop()
+	if n := wrote.Load(); n != 1 {
+		t.Errorf("%d writes after one approval", n)
 	}
 }
