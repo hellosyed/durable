@@ -29,6 +29,8 @@ var Script = []fake.Turn{
 	turn("", call("look", "b1"), call("look", "b2"), call("look", "b3"), call("look", "b4"), call("look", "b5")),
 	turn("Now to work.", call("dig", "d1"), call("look", "l3"), call("dig", "d2"), call("break", "x1"), call("missing", "m1")),
 	turn("", call("look", "l4"), call("look", "l5"), call("look", "l6")),
+	turn("Almost done.", call("dig", "d3")), // A snapshot comes after this turn.
+	turn("", call("look", "l7"), call("look", "l8")),
 	turn("The garden is tidy."),
 }
 

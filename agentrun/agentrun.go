@@ -16,6 +16,8 @@ package agentrun
 import (
 	"context"
 	"fmt"
+	"maps"
+	"slices"
 	"strings"
 
 	"github.com/syedshariq-a/harness/agent"
@@ -70,7 +72,8 @@ type Event struct {
 	RunID string
 	Event agent.Event
 	// Replayed means the event comes from the journal and not from the model or
-	// a tool. A replayed reply arrives as whole texts, not piece by piece.
+	// a tool. A replayed reply arrives as whole texts, not piece by piece. A run
+	// that goes on from a snapshot only replays the turns after it.
 	Replayed bool
 }
 
@@ -78,7 +81,8 @@ type Event struct {
 //
 // Tool calls that harness marks Safe run at the same time. The others, and those
 // that need approval, run after them, one by one. A model call or a tool that was at work during a crash runs
-// again, so tools with side effects must be safe to repeat.
+// again, so tools with side effects must be safe to repeat. Their context has a
+// durable.IdempotencyKey for services that take one.
 func Workflow(d Deps) durable.Workflow[Input, *Result] {
 	return func(ctx durable.Context, in Input) (*Result, error) {
 		w := &worker{
@@ -92,6 +96,21 @@ func Workflow(d Deps) durable.Workflow[Input, *Result] {
 		}
 		return w.run(ctx, in)
 	}
+}
+
+// snapshotEvery is the number of turns from one snapshot to the next. Each holds
+// the whole conversation, so one for every turn would make the journal of a long
+// run grow with the square of its length. Changing the number breaks the runs in
+// progress, since a snapshot is a journaled call.
+const snapshotEvery = 5
+
+// snapshot is all that the loop needs to go on after the tools of a turn.
+type snapshot struct {
+	State    core.State          `json:"state"`
+	Results  core.ToolResults    `json:"results"`            // the input that State gets next
+	Messages []provider.Message  `json:"messages,omitempty"` // the transcript, if it is not State.Messages
+	Stop     provider.StopReason `json:"stop"`
+	Asked    []string            `json:"asked,omitempty"`
 }
 
 // worker takes one run from start to end, on one worker.
@@ -109,7 +128,22 @@ func (w *worker) run(ctx durable.Context, in Input) (*Result, error) {
 		state core.State
 		input core.Input = core.Start{Prompt: in.Prompt}
 		res   Result
+		// With compaction, the conversation can lose what the transcript keeps.
+		differs = cfg.CompactAt > 0
 	)
+	s, found, err := durable.LatestSnapshot[snapshot](ctx)
+	if err != nil {
+		return nil, err
+	}
+	if found {
+		state, input, res.Messages, res.Stop = s.State, s.Results, s.Messages, s.Stop
+		if !differs {
+			res.Messages = slices.Clone(state.Messages)
+		}
+		for _, name := range s.Asked {
+			w.asked[name] = true
+		}
+	}
 	for {
 		next, effect, err := core.Next(cfg, state, input)
 		if err != nil {
@@ -131,7 +165,17 @@ func (w *worker) run(ctx durable.Context, in Input) (*Result, error) {
 			if err != nil {
 				return nil, fmt.Errorf("tools of turn %d: %w", state.Turn, err)
 			}
-			input = core.ToolResults{Results: results}
+			answer := core.ToolResults{Results: results}
+			input = answer
+			if state.Turn%snapshotEvery == 0 {
+				s := snapshot{State: state, Results: answer, Stop: res.Stop, Asked: slices.Sorted(maps.Keys(w.asked))}
+				if differs {
+					s.Messages = res.Messages
+				}
+				if err := durable.Snapshot(ctx, s); err != nil {
+					return nil, err
+				}
+			}
 		case core.Compact:
 			result, err := w.compact(ctx, effect.Request)
 			if err != nil {

@@ -383,3 +383,98 @@ func TestApprovalGate(t *testing.T) {
 		t.Errorf("got  %+v\nwant %+v", got, want)
 	}
 }
+
+// A long run that is stopped at every turn gives the same result as one that is
+// not, whether or not compaction has changed the conversation.
+func TestSnapshots(t *testing.T) {
+	t.Parallel()
+	for name, cfg := range map[string]core.Config{
+		"whole": {}, "cleared": {CompactAt: 100, KeepTurns: 1}, "summarized": {CompactAt: 1, KeepTurns: 1},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			script := []fake.Turn{}
+			for i := range 12 {
+				script = append(script, with(calls("big"), func(f *fake.Turn) {
+					call, _ := f.Parts[0].(provider.ToolCall)
+					call.ID = fmt.Sprint("call", i)
+					f.Parts[0] = call
+				}))
+				if name == "summarized" && i > 0 {
+					script = append(script, fake.Say(fmt.Sprint("summary ", i)))
+				}
+			}
+			script = append(script, fake.Say("done"))
+			tools := newTools(t)
+			model := fake.New(script...)
+			want, err := agent.Run(t.Context(), cfg, model, tools, prompt)
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			s := openStore(t)
+			// One provider for all workers, so it notices a call that is made again.
+			d := agentrun.Deps{Provider: fake.New(script...), Tools: tools, RequireApproval: func(provider.ToolCall) bool { return true }}
+			for i := range 12 {
+				e, stop := start(t, s, d, cfg)
+				signal := agentrun.ApprovalSignal(fmt.Sprint("call", i))
+				for deadline := time.Now().Add(20 * time.Second); ; time.Sleep(time.Millisecond) {
+					r, err := s.GetRun(t.Context(), "r1")
+					if err != nil || time.Now().After(deadline) || r.Status.Terminal() {
+						t.Fatalf("waiting for %s: %+v, %v", signal, r, err)
+					}
+					if r.WaitSignal == signal {
+						break
+					}
+				}
+				stop()
+				if err := agentrun.Approve(t.Context(), e, "r1", fmt.Sprint("call", i)); err != nil {
+					t.Fatal(err)
+				}
+			}
+			e, _ := start(t, s, d, cfg)
+			got, err := result(t, e)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got, want := toJSON(t, got), toJSON(t, agentrun.Result(*want)); got != want {
+				t.Errorf("got  %s\nwant %s", got, want)
+			}
+			if entry, err := s.LatestSnapshot(t.Context(), "r1"); err != nil || entry == nil {
+				t.Errorf("no snapshot: %v", err)
+			}
+		})
+	}
+}
+
+// Tools get a key for the services they call, and large results a blob.
+func TestToolKeyAndLargeResult(t *testing.T) {
+	t.Parallel()
+	content := strings.Repeat("0123456789abcdef", 1<<16)
+	var key atomic.Value
+	tools, err := tool.NewRegistry(tool.New("fetch", "", func(ctx context.Context, _ none) (string, error) {
+		key.Store(durable.IdempotencyKey(ctx))
+		return content, nil
+	}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	s := openStore(t)
+	e, _ := start(t, s, agentrun.Deps{
+		Provider: fake.New(calls("fetch"), fake.Say("done")), Tools: tools, OutputCap: 2 << 20,
+	}, core.Config{})
+	res, err := result(t, e)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got, ok := res.Messages[2].Parts[0].(provider.ToolResult); !ok || got.Content != content {
+		t.Error("the model did not get the whole result")
+	}
+	if key.Load() != "r1/2" {
+		t.Errorf("key %q, want r1/2", key.Load())
+	}
+	entries, err := s.Load(t.Context(), "r1", 0)
+	if err != nil || len(entries) != 3 || entries[1].BlobHash == nil || entries[1].Output != nil {
+		t.Errorf("journal: %d entries, %v", len(entries), err)
+	}
+}

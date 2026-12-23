@@ -87,13 +87,16 @@ func (v victim) journal(ctx context.Context) (calls []string, entries []store.En
 		return nil, nil, err
 	}
 	defer func() { err = errors.Join(err, s.Close()) }()
-	entries, err = s.Load(ctx, "r1")
+	entries, err = s.Load(ctx, "r1", 0)
 	turn := 0
 	for _, e := range entries {
-		if e.Name == "model" {
+		switch {
+		case e.Kind == store.KindSnapshot:
+			calls = append(calls, "snapshot")
+		case e.Name == "model":
 			calls = append(calls, torture.ModelCall(turn))
 			turn++
-		} else {
+		default:
 			calls = append(calls, e.Name)
 		}
 	}
@@ -265,12 +268,15 @@ func (v victim) checkEnd(ctx context.Context, got, want string, recorded []strin
 	if err != nil {
 		return err
 	}
+	if !slices.Contains(calls, "snapshot") {
+		return errors.New("the run has no snapshot")
+	}
 	for i, e := range entries {
 		if e.Seq != int64(i+1) {
 			return fmt.Errorf("entry %d of the journal has seq %d", i+1, e.Seq)
 		}
 		// Unknown tools have a result, but there is nothing to call.
-		if !strings.HasPrefix(e.Name, "tool:missing:") && !slices.Contains(recorded, calls[i]) {
+		if e.Kind == store.KindStep && !strings.HasPrefix(e.Name, "tool:missing:") && !slices.Contains(recorded, calls[i]) {
 			return fmt.Errorf("%s has a result but never ran", calls[i])
 		}
 	}
