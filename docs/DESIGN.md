@@ -4,7 +4,7 @@ How durable works, and the choices behind it. It covers what is built so far.
 
 ## The journal
 
-A run is a row in `runs`, and its journal is a list of entries in `journal` with the primary key `(run_id, seq)`. Every journaled call a workflow makes (`Step`, `Go`, `Now`) takes the next seq from a counter, and then does one of two things:
+A run is a row in `runs`, and its journal is a list of entries in `journal` with the primary key `(run_id, seq)`. Every journaled call a workflow makes (`Step`, `Go`, `Now`, `Sleep`, `Await`) takes the next seq from a counter, and then does one of two things:
 
 1. **The journal has an entry at that seq.** Check that it was made by the same call, then return what it recorded.
 2. **It has none.** Do the work, append the entry, then return.
@@ -69,6 +69,22 @@ Leases in Postgres are timed by the clock of the database, so the clocks of the 
 
 A run that nobody has begun fits any version, and belongs to the version that claims it first. Otherwise a run started just before a deploy would wait for a worker that is gone.
 
+### Waiting
+
+`Sleep` journals the time to wake up. `Await` journals the payload of its signal once it is there. If the wait isn't over, the attempt ends: the run becomes `waiting`, with a time or a signal name in its row, and the goroutine is gone. Later a worker claims it and replays it up to the same call.
+
+- **No wake-up gets lost.** A signal can arrive between the moment `Await` looks for it and the moment the run is suspended. So nothing depends on that order: `Claim` itself looks for waiting runs whose signal is there, or whose time has passed. The sender doesn't have to wake anybody.
+- **The store decides when a sleep is over.** It gives out the run, so a worker whose clock is behind must believe it. Otherwise the worker would suspend the run again and get it back at once, in a loop.
+- **Steps in progress finish first.** `Sleep` and `Await` wait for the steps started by `Go`, since a suspended run must have none.
+- **A signal is a value with a name, and is sent once.** Sending it again does nothing, which makes it safe to retry. Another payload under the same name is an error, so a rejection can't be overruled by a late approval without anybody noticing. For a series of messages, put a number in the name.
+- **A payload of the wrong type is an error for the workflow**, not the end of the run, because it comes from outside. A replay gives the same error.
+
+### Cancelling
+
+`Cancel` makes the run `cancelled` in the store at once, whoever has it. The worker finds out at the workflow's next journaled call, which checks the row before it does any work. That is one small read for each new step, next to a write that has to reach the disk. It also stops a worker that has lost the run from starting another step.
+
+The step in progress isn't interrupted, and its result is still journaled, because the journal should show what was done. Then the workflow ends with `Goexit`, as for the other reasons to stop. It doesn't get an `ErrCancelled` that it could ignore, only its deferred functions run. `Result` returns `ErrCancelled`.
+
 ### One statement does the epoch check and the write
 
 `Append` is a single `INSERT ... SELECT ... FROM runs WHERE id = ? AND epoch = ?`. No row inserted means the epoch is stale, and a primary key conflict means the seq is taken. `Claim` is a single `UPDATE ... RETURNING`. Neither has a gap for another process to get in.
@@ -89,6 +105,7 @@ In SQLite that is all, because it has one writer at a time. In Postgres, a claim
 
 - **Tools marked Exclusive don't use `Go`.** harness promises that they never overlap with anything. The Safe calls of a turn run together with `Go`, then the Exclusive ones run one at a time with `Step`. That is harness's own order. The seqs follow it, so they can differ from the order of the calls in the reply. The model still gets the results in call order.
 - **A tool stopped by a shutdown has no result.** harness turns every tool failure into a result for the model. Here, if the tool failed and the worker is stopping, nothing is journaled and the next worker makes the call again. A tool's own timeout is still a result.
+- **Calls that need approval wait one by one**, after the others of the turn have run. The decision is a signal named `approve:<call id>`. If a model uses an id twice, the second wait gets another name, so that one approval never covers two calls. A decision that can't be read counts as a rejection.
 - **Model calls have one layer of retries**, harness's. It knows which errors may go away and counts the tokens of failed attempts.
 - **A run that reaches a limit completes**, with the limit in `Result.Reason`. A failed run has no output, only the text of its error, so its transcript would be left in the journal alone. That is what happens when a model call runs out of retries, so set `Deps.Retry` high enough to outlast an outage.
 - **Replayed events are marked.** An observer gets the events of journaled steps with `Replayed` set, and a reply as whole texts.
@@ -119,7 +136,13 @@ The seed fixes when to kill, but where a timer lands also depends on the machine
 
 This shows what a dead process leaves behind. It doesn't test power loss, which relies on SQLite and the disk.
 
+### Random workflows
+
+A property test makes up workflows out of steps, failing steps, batches, sleeps and signals. It cuts the worker off from the store after a random number of writes, with the last one arriving or not, and starts another. The output must be what the program gives without the engine, no journaled step may run again, and the seqs must have no gaps.
+
 ## Limits for now
+
+- **An idle worker looks at every waiting run.** With 5,000 of them in SQLite, that took about 2 ms for each poll.
 
 - **Workers poll** for runs every 50 ms when they have nothing to do. In SQLite each poll takes the write lock for a moment.
 - **A step that ignores its context can't be stopped.** Go has no way to end a goroutine from outside.

@@ -13,6 +13,9 @@ Notable changes are listed here, in the style of [Keep a Changelog](https://keep
 - `WithCodeVersion` and `WithCompatibleVersions`, which keep a run with workers whose code fits it.
 - `durable.Go`, which runs steps at the same time and re-runs only the unfinished ones after a crash.
 - `agentrun`, which runs the [harness](https://github.com/syedshariq-a/harness) agent loop durably.
+- `Sleep`, `Await`, `Signal` and `Cancel`. A waiting run needs no worker.
+- Approval of tool calls in `agentrun`.
+- `durable signal`, `approve`, `reject` and `cancel`.
 - `durable runs show`, which prints a run's journal.
 - A torture test that puts agent runs through random crashes.
 - Failpoints, and tests that crash a real process at each of them.

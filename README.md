@@ -2,7 +2,7 @@
 
 A small durable execution engine for Go: it journals every step, so a run survives `kill -9` and resumes without redoing finished work.
 
-> **Status: early development.** The journal, replay, parallel steps, the agent driver, many workers, and the SQLite and Postgres stores work and are tested against real crashes. The rest is [on the way](#what-works-today), and the API can still change.
+> **Status: early development.** The journal, replay, parallel steps, the agent driver, waiting for timers, signals and approvals, many workers, and the SQLite and Postgres stores work and are tested against real crashes. The rest is [on the way](#what-works-today), and the API can still change.
 
 It is a library, not a server. You write a function as a sequence of steps, and durable saves each step's result to a database before your code sees it. If the process dies, the next one runs the function again, gets the finished steps from the journal, and carries on from the first unfinished one.
 
@@ -92,6 +92,24 @@ video, err := b.Wait(ctx)
 
 If the process dies when one of the two is done, only the other runs again.
 
+## Waiting
+
+A run can wait for minutes or months. While it does, it is only a row in the database: no worker holds it, and any of them can continue it.
+
+```go
+err := durable.Sleep(ctx, 24*time.Hour)              // the time to wake up survives a restart
+order, err := durable.Await[Order](ctx, "confirmed") // until somebody sends the signal
+```
+
+From outside the workflow:
+
+```go
+durable.Signal(ctx, engine, "order-42", "confirmed", order) // may also come before the run waits for it
+durable.Cancel(ctx, engine, "order-42")
+```
+
+A signal is sent once under each name. Cancelling lets the step in progress finish and stops the run at its next one, and `Result` then returns `ErrCancelled`.
+
 ## Durable agents
 
 The `agentrun` package runs the agent loop of [harness](https://github.com/syedshariq-a/harness). Each model call and each tool call is a step, so a long run survives a crash without paying for its finished model calls again:
@@ -110,11 +128,29 @@ result, err := durable.Result[*agentrun.Result](ctx, engine, "run-1")
 
 A model call that was in progress during a crash is made again, which costs tokens but is safe. A tool that was in progress also runs again, so **a tool with side effects has to be safe to repeat**.
 
-To see what a run has done:
+### Approvals
+
+Set `RequireApproval` to choose the tool calls that need a yes from a person first. The run waits for it without a worker, so the answer can come days later and on another machine:
+
+```go
+agentrun.Deps{
+	// ...
+	RequireApproval: func(c provider.ToolCall) bool { return c.Name == "write_file" },
+}
+```
+
+If the call is rejected, the tool doesn't run, and the model gets the reason as an error.
+
+## Command line
 
 ```bash
-go run ./cmd/durable -db runs.db runs show run-1   # or -db postgres://...
+durable -db runs.db runs show run-1            # what it has done, and what it waits for
+durable -db runs.db approve run-1 call_7       # or: reject run-1 call_7 "not on a Friday"
+durable -db runs.db signal run-1 confirmed '{"Item": "kettle"}'
+durable -db runs.db cancel run-1
 ```
+
+`-db` also takes a `postgres://` URL. Install it with `go install ./cmd/durable`.
 
 ## Rules for workflow code
 
@@ -122,7 +158,7 @@ A replay runs your function again, so it has to make the same calls in the same 
 
 | Don't | Do |
 | --- | --- |
-| `time.Now()` | `durable.Now(ctx)` |
+| `time.Now()`, `time.Sleep()` | `durable.Now(ctx)`, `durable.Sleep(ctx, d)` |
 | `math/rand`, `crypto/rand`, new UUIDs | Make the value in a step |
 | Read files, the network or the environment | Read it in a step |
 | Range over a map to decide which steps run | Sort the keys first |
@@ -136,7 +172,7 @@ Results go through `encoding/json`, so a step's result type has to survive that.
 - [x] `Step` with retries, timeouts and input checks; `Now`; replay; non-determinism detection; SQLite store; crash tests
 - [x] Parallel steps, the agent driver and `durable runs show`
 - [x] Many workers with leases, code versions, and a Postgres store
-- [ ] `Sleep`, waiting for signals, approvals and cancellation
+- [x] `Sleep`, waiting for signals, approvals and cancellation
 - [ ] Snapshots, large outputs and idempotency keys for steps
 - [ ] More of the command line tool, and benchmarks
 
@@ -150,6 +186,8 @@ make lint test
 ```
 
 The crash tests build a worker with named crash points, let it exit with status 137 at one of them, start it again, and count which steps ran. A torture test then kills 200 agent runs at random, by `SIGKILL` and at crash points, until each one completes. It checks that each result matches an uninterrupted run and that no journaled call was made again. `make torture` does it 10,000 times.
+
+A property test does the same for random workflows with every kind of call.
 
 [DESIGN.md](docs/DESIGN.md) explains how the engine works and why.
 
