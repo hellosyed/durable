@@ -1,5 +1,5 @@
 .DEFAULT_GOAL := help
-.PHONY: help setup lint fmt test torture vuln
+.PHONY: help setup lint fmt test torture bench vuln
 
 # Fetch the author's modules from GitHub itself, not through the public proxy.
 export GOPRIVATE ?= github.com/syedshariq-a/*
@@ -36,6 +36,9 @@ test: ## Run every test with the race detector, the crash tests included
 
 torture: ## Put 10,000 agent runs through random crashes, with a random seed
 	go test -count=1 -timeout=0 -v -run=TestTortureCI ./internal/torture -iterations=10000 -seed=0
+
+bench: ## Measure what a step costs, and how long a replay takes
+	go test -run='^$$' -bench=. -benchtime=2s .
 
 vuln: ## Look for known vulnerabilities in the code and the Go release
 	go run golang.org/x/vuln/cmd/govulncheck@v1.11.0 ./...

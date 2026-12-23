@@ -37,10 +37,10 @@ var server = sync.OnceValues(func() (string, error) {
 var databases atomic.Int64
 
 // New returns the URL of a new, empty database. It skips the test when Docker
-// isn't available.
-func New(t *testing.T) string {
+// isn't available, and fails a benchmark.
+func New(t testing.TB) string {
 	t.Helper()
-	if os.Getenv(RequireEnv) == "" {
+	if t, ok := t.(*testing.T); ok && os.Getenv(RequireEnv) == "" {
 		testcontainers.SkipIfProviderIsNotHealthy(t)
 	}
 	base, err := server()
