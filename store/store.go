@@ -100,8 +100,9 @@ type Claimant struct {
 	Accepts   []string // other versions whose runs it can continue
 }
 
-// Store saves runs and their journals. Each method is atomic, and has reached
-// stable storage by the time it returns without an error.
+// Store saves runs and their journals. Each method is atomic. By the time it
+// returns without an error, its changes survive a crash of the process, and a
+// power cut as far as the database and the system's sync to disk allow.
 type Store interface {
 	// CreateRun saves a new pending run. It does nothing if the id exists.
 	CreateRun(ctx context.Context, r Run) error

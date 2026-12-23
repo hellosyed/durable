@@ -6,12 +6,12 @@ How durable works, and the choices behind it.
 
 | | [Temporal](https://docs.temporal.io/encyclopedia/event-history/event-history-go) | [Restate](https://docs.restate.dev/concepts/durable_execution) | [DBOS](https://docs.dbos.dev/architecture) | durable |
 | --- | --- | --- | --- | --- |
-| Runs as | A server and your workers | A server in front of your services | A library and Postgres | A library and SQLite or Postgres |
-| Saves | A history of events, from the commands of the workflow | One journal entry per action | One row per step | One journal entry per call |
-| Changed code | Fails as non-deterministic; has versioning | Runs stay with their deployment | Runs stay with their version | Fails as non-deterministic; runs stay with their version |
+| Runs as | A server and your workers | A server in front of your services | A library with Postgres, or SQLite in Go | A library with SQLite or Postgres |
+| Saves | A history of events, from the commands of the workflow | Each operation and its result, in a journal | The outcome of each step | One journal entry per call |
+| Changed code | A mismatch is an error that is retried; has patching and versioned workers | Runs stay with the deployment they began on | Runs stay with their version; has patching | Runs stay with their version; a mismatch fails the run |
 
 - **From Temporal:** the workflow is replayed from the top and compared with what it did before, and time comes from the journal.
-- **From Restate:** a journal with one entry per call, epochs that shut out an old worker, and a stable idempotency key.
+- **From Restate:** a journal of calls and their results, epochs that shut out an old worker, and a stable idempotency key.
 - **From DBOS:** a library with an SQL database instead of a server to operate.
 
 It leaves out what those systems need for large installations: a server that pushes work to workers, child workflows, schedules, changing a workflow while it runs, a web interface, and deleting old runs. If you need those, use one of them.
@@ -132,7 +132,7 @@ In SQLite that is all, because it has one writer at a time. In Postgres, a claim
 ### SQLite settings
 
 - `journal_mode=WAL`, so readers don't block the writer.
-- `synchronous=FULL`. In WAL mode the usual `NORMAL` can lose the last commits on power loss. That is no good for a journal, whose entries stand for things that already happened. Every step pays for a sync to disk.
+- `synchronous=FULL`. In WAL mode the usual `NORMAL` can lose the last commits on power loss. That is no good for a journal, whose entries stand for things that already happened. Every step pays for a sync to disk. On macOS an ordinary sync does not empty the cache of the drive, so a power cut there can still lose the last entries. A crash of the process can't.
 - Times are integers, Unix microseconds, so comparing leases never depends on how a driver formats a timestamp.
 
 ## The agent driver

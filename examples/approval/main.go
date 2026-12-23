@@ -2,8 +2,11 @@
 // needs a yes before it writes one. Kill it at any point and start it again: no
 // finished call is made twice. The model is a script, so it needs no API key.
 //
-//	go run ./examples/approval
-//	go run ./cmd/durable -db approval.db approve demo w1
+//	go build -o bin/ ./examples/approval ./cmd/durable
+//	bin/approval
+//	bin/durable -db approval.db approve demo w1
+//
+// Don't kill it under "go run": that ends go and leaves the program running.
 package main
 
 import (

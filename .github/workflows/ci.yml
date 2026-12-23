@@ -42,6 +42,8 @@ jobs:
       GOTOOLCHAIN: local
       # Fail rather than skip if the Postgres tests can't start a container.
       DURABLE_REQUIRE_POSTGRES: "1"
+      # The runner is thrown away, so nothing has to remove the containers.
+      TESTCONTAINERS_RYUK_DISABLED: "true"
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with: {persist-credentials: false}

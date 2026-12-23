@@ -4,10 +4,23 @@ A small durable execution engine for Go: it journals every step, so a run surviv
 
 It is a library, not a server. You write a function as a sequence of steps, and durable saves each step's result to a database before your code sees it. If the process dies, the next one runs the function again, gets the finished steps from the journal, and carries on from the first unfinished one.
 
-Here is an agent that reads three files at once. It was killed with `kill -9` when two of them were done, started again, and later approved from another terminal:
+Here is an agent that reads three files at once. `kill -9` ends it when two of them are done:
 
 ```console
-$ go run ./examples/approval        # the second start
+$ go build -o bin/ ./examples/approval ./cmd/durable
+$ bin/approval & sleep 4; kill -9 $!
+executed  model: I'll read the notes first.
+started   read_file {"path":"api.md"}
+started   read_file {"path":"docs.md"}
+started   read_file {"path":"cli.md"}
+executed  read_file {"path":"api.md"}
+executed  read_file {"path":"cli.md"}
+```
+
+Started again, it makes only the call that was cut off. Then it waits for approval:
+
+```console
+$ bin/approval
 replayed  model: I'll read the notes first.
 replayed  read_file {"path":"api.md"}
 replayed  read_file {"path":"cli.md"}
@@ -16,23 +29,25 @@ executed  read_file {"path":"docs.md"}
 executed  model: Now I'll write the release notes.
 ```
 
+From another terminal:
+
 ```console
-$ durable -db approval.db approve demo w1
+$ bin/durable -db approval.db approve demo w1
 Sent.
-$ durable -db approval.db runs show demo
+$ bin/durable -db approval.db runs show demo
 ...
 SEQ  KIND   NAME                CLAIM  LAST CLAIM  AFTER    RESULT
-1    step   model               1      replayed    2ms      {"message":{"role":"assistant",...
-2    step   tool:read_file:r1   1      replayed    1.004s   {"call_id":"r1","content":"notes from api.md",...
-3    step   tool:read_file:r2   1      replayed    2.002s   {"call_id":"r2","content":"notes from cli.md",...
-4    step   tool:read_file:r3   2      replayed    10.692s  {"call_id":"r3","content":"notes from docs.md",...
-5    step   model               2      replayed    10.696s  {"message":{"role":"assistant",...
-6    await  approve:w1          3      executed    13.328s  {"approved":true}
-7    step   tool:write_file:w1  3      executed    13.328s  {"call_id":"w1","content":"wrote RELEASE.md",...
-8    step   model               3      executed    13.329s  {"message":{"role":"assistant",...
+1    step   model               1      replayed    1ms      {"message":{"role":"assistant",...
+2    step   tool:read_file:r1   1      replayed    1.003s   {"call_id":"r1","content":"notes from api.md",...
+3    step   tool:read_file:r2   1      replayed    2.003s   {"call_id":"r2","content":"notes from cli.md",...
+4    step   tool:read_file:r3   2      replayed    10.02s   {"call_id":"r3","content":"notes from docs.md",...
+5    step   model               2      replayed    10.024s  {"message":{"role":"assistant",...
+6    await  approve:w1          3      executed    12.526s  {"approved":true}
+7    step   tool:write_file:w1  3      executed    12.526s  {"call_id":"w1","content":"wrote RELEASE.md",...
+8    step   model               3      executed    12.526s  {"message":{"role":"assistant",...
 ```
 
-Each start or wake-up is a new claim. `CLAIM` is the one in which a step ran, and none ran twice.
+Each start or wake-up is a new claim, and `CLAIM` is the one in which a step finished. No finished step ran again. The third read was in progress during the kill, so it had to start over.
 
 ## What it guarantees
 
@@ -231,7 +246,7 @@ Results go through `encoding/json`, so a step's result type has to survive that.
 | Replaying 10,000 steps | 12 ms | 14 ms |
 | The same with a snapshot every 100 steps | 0.2 ms | 1.5 ms |
 
-Postgres ran in a container inside a virtual machine on the same computer. Writes to SQLite are this fast because macOS doesn't wait for the drive to empty its cache on an ordinary sync. Expect a step to take as long as a real sync to disk on Linux.
+Postgres ran in a container inside a virtual machine on the same computer. Writes to SQLite are this fast because macOS doesn't wait for the drive to empty its cache on an ordinary sync. On Linux, expect a step to take as long as a real sync to disk.
 
 ## Limits
 
