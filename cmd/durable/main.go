@@ -1,29 +1,37 @@
-// Command durable looks into a durable database.
+// Command durable looks into a durable database, and signals and cancels its runs.
 package main
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"flag"
 	"fmt"
 	"io"
 	"os"
 	"os/signal"
+	"slices"
 	"strconv"
 	"strings"
 	"text/tabwriter"
 	"time"
 	"unicode"
 
+	"github.com/syedshariq-a/durable"
+	"github.com/syedshariq-a/durable/agentrun"
 	"github.com/syedshariq-a/durable/store"
 	"github.com/syedshariq-a/durable/store/postgres"
 	"github.com/syedshariq-a/durable/store/sqlite"
 )
 
-const usage = `Usage: durable [-db file|url] runs show <run-id>
+const usage = `Usage: durable [-db file|url] <command>
 
 Commands:
-  runs show   print a run and each entry of its journal
+  runs show <run>                print a run and each entry of its journal
+  signal <run> <name> [json]     send a signal, with null as the default payload
+  approve <run> <call>           let an agent's tool call run
+  reject <run> <call> [reason]   keep it from running, and tell the model why
+  cancel <run>                   end a run at its next step
 
 Flags:
   -db file|url    SQLite file or postgres:// URL (default "durable.db")
@@ -49,15 +57,77 @@ func run(ctx context.Context, args []string, out io.Writer) error {
 	if err := flags.Parse(args); err != nil {
 		return err
 	}
-	if args = flags.Args(); len(args) != 3 || args[0] != "runs" || args[1] != "show" {
-		return errors.New("want: runs show <run-id> (see durable -h)")
+	cmd, err := parse(flags.Args())
+	if err != nil {
+		return err
 	}
 	s, err := open(ctx, *db)
 	if err != nil {
 		return err
 	}
 	defer func() { _ = s.Close() }()
-	return show(ctx, s, args[2], out)
+	return cmd(ctx, s, out)
+}
+
+type command func(ctx context.Context, s store.Store, out io.Writer) error
+
+func parse(args []string) (command, error) {
+	count := len(args)
+	args = append(slices.Clone(args), make([]string, 4)...) // Missing ones are empty.
+	name, id, what, extra := args[0], args[1], args[2], args[3]
+	send := func(signal string, do func(ctx context.Context, e *durable.Engine) error) command {
+		return func(ctx context.Context, s store.Store, out io.Writer) error {
+			if err := do(ctx, durable.New(s)); err != nil {
+				return err
+			}
+			return report(ctx, s, id, signal, out)
+		}
+	}
+	switch {
+	case name == "runs" && id == "show" && count == 3:
+		return func(ctx context.Context, s store.Store, out io.Writer) error { return show(ctx, s, what, out) }, nil
+	case name == "signal" && (count == 3 || count == 4):
+		if extra == "" {
+			extra = "null"
+		}
+		if !json.Valid([]byte(extra)) {
+			return nil, fmt.Errorf("the payload is not JSON: %s", extra)
+		}
+		return send(what, func(ctx context.Context, e *durable.Engine) error {
+			return durable.Signal(ctx, e, id, what, json.RawMessage(extra))
+		}), nil
+	case name == "approve" && count == 3:
+		return send(agentrun.ApprovalSignal(what), func(ctx context.Context, e *durable.Engine) error {
+			return agentrun.Approve(ctx, e, id, what)
+		}), nil
+	case name == "reject" && (count == 3 || count == 4):
+		return send(agentrun.ApprovalSignal(what), func(ctx context.Context, e *durable.Engine) error {
+			return agentrun.Reject(ctx, e, id, what, extra)
+		}), nil
+	case name == "cancel" && count == 2:
+		return func(ctx context.Context, s store.Store, _ io.Writer) error {
+			return durable.Cancel(ctx, durable.New(s), id)
+		}, nil
+	}
+	return nil, errors.New("unknown command or wrong arguments (see durable -h)")
+}
+
+// report says so if the run waits for something else than what was just sent,
+// since a misspelled name looks like any other signal.
+func report(ctx context.Context, s store.Store, runID, sent string, out io.Writer) error {
+	r, err := s.GetRun(ctx, runID)
+	if err != nil {
+		return err
+	}
+	switch {
+	case r.Status.Terminal():
+		_, err = fmt.Fprintf(out, "Sent, but the run is already %s.\n", r.Status)
+	case r.WaitSignal != "" && r.WaitSignal != sent:
+		_, err = fmt.Fprintf(out, "Sent, but the run is waiting for %q.\n", printable(r.WaitSignal))
+	default:
+		_, err = fmt.Fprintln(out, "Sent.")
+	}
+	return err
 }
 
 type closingStore interface {
@@ -96,6 +166,13 @@ func show(ctx context.Context, s store.Store, runID string, out io.Writer) error
 	row("Run", r.ID)
 	row("Workflow", r.Workflow)
 	row("Status", string(r.Status))
+	if r.Status == store.StatusWaiting {
+		if r.WaitSignal != "" {
+			row("Waits for", "signal "+r.WaitSignal)
+		} else {
+			row("Waits for", r.WakeAt.Format(time.RFC3339))
+		}
+	}
 	row("Claims", strconv.FormatInt(r.Epoch, 10))
 	row("Created", r.CreatedAt.Format(time.RFC3339))
 	row("Input", string(r.Input))

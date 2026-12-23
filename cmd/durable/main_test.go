@@ -1,12 +1,14 @@
 package main
 
 import (
+	"errors"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
 	"time"
 
+	"github.com/syedshariq-a/durable"
 	"github.com/syedshariq-a/durable/internal/pgtest"
 	"github.com/syedshariq-a/durable/store"
 	"github.com/syedshariq-a/durable/store/postgres"
@@ -72,6 +74,12 @@ func TestBadArguments(t *testing.T) {
 		{"runs"},
 		{"runs", "show"},
 		{"-nope"},
+		{"nope", "r1"},
+		{"signal", "r1"},
+		{"signal", "r1", "go", "{"},
+		{"approve", "r1"},
+		{"cancel"},
+		{"cancel", "r1", "r2"},
 		{"-db", missing, "runs", "show", "r1"},
 	} {
 		if err := run(t.Context(), args, &strings.Builder{}); err == nil {
@@ -105,5 +113,55 @@ func TestRunsShowPostgres(t *testing.T) {
 	}
 	if !strings.Contains(out.String(), "Status    pending") {
 		t.Errorf("got:\n%s", out.String())
+	}
+}
+
+func TestSignalApproveRejectCancel(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "runs.db")
+	s, err := sqlite.Open(t.Context(), path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = s.Close() }()
+	if err := s.CreateRun(t.Context(), store.Run{ID: "r1", Workflow: "agent", Input: []byte("1")}); err != nil {
+		t.Fatal(err)
+	}
+	r, err := s.Claim(t.Context(), store.Claimant{Worker: "w", Workflows: []string{"agent"}}, time.Minute)
+	if err != nil || r == nil {
+		t.Fatalf("claim: %+v, %v", r, err)
+	}
+	if err := s.Suspend(t.Context(), "r1", r.Epoch, store.Wait{Signal: "approve:c1"}); err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		args   []string
+		out    string
+		err    error
+		signal string
+		saved  string
+	}{
+		{args: []string{"runs", "show", "r1"}, out: "Waits for  signal approve:c1"},
+		{args: []string{"signal", "r1", "go"}, out: `waiting for "approve:c1"`, signal: "go", saved: "null"},
+		{args: []string{"signal", "r1", "data", `{"a": 1}`}, out: "Sent", signal: "data", saved: `{"a":1}`},
+		{args: []string{"approve", "r1", "c1"}, out: "Sent.", signal: "approve:c1", saved: `{"approved":true}`},
+		{args: []string{"reject", "r1", "c1"}, err: durable.ErrSignalTaken},
+		{args: []string{"reject", "r1", "c2", "too risky"}, out: "Sent", signal: "approve:c2", saved: `{"approved":false,"reason":"too risky"}`},
+		{args: []string{"cancel", "r1"}},
+		{args: []string{"approve", "r1", "c3"}, out: "already cancelled"},
+		{args: []string{"cancel", "r2"}, err: durable.ErrRunNotFound},
+	} {
+		var out strings.Builder
+		err := run(t.Context(), append([]string{"-db", path}, tc.args...), &out)
+		if !errors.Is(err, tc.err) || !strings.Contains(out.String(), tc.out) {
+			t.Errorf("%q: got %v and\n%s", tc.args, err, out.String())
+		}
+		if tc.signal != "" {
+			if saved, _, err := s.GetSignal(t.Context(), "r1", tc.signal); err != nil || string(saved) != tc.saved {
+				t.Errorf("%q saved %s, %v", tc.args, saved, err)
+			}
+		}
+	}
+	if r, err := s.GetRun(t.Context(), "r1"); err != nil || r.Status != store.StatusCancelled {
+		t.Errorf("run: %+v, %v", r, err)
 	}
 }
