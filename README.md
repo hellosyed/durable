@@ -2,9 +2,37 @@
 
 A small durable execution engine for Go: it journals every step, so a run survives `kill -9` and resumes without redoing finished work.
 
-> **Status: early development.** The journal, replay, parallel steps, the agent driver, waiting for timers, signals and approvals, snapshots, many workers, and the SQLite and Postgres stores work and are tested against real crashes. The rest is [on the way](#what-works-today), and the API can still change.
-
 It is a library, not a server. You write a function as a sequence of steps, and durable saves each step's result to a database before your code sees it. If the process dies, the next one runs the function again, gets the finished steps from the journal, and carries on from the first unfinished one.
+
+Here is an agent that reads three files at once. It was killed with `kill -9` when two of them were done, started again, and later approved from another terminal:
+
+```console
+$ go run ./examples/approval        # the second start
+replayed  model: I'll read the notes first.
+replayed  read_file {"path":"api.md"}
+replayed  read_file {"path":"cli.md"}
+started   read_file {"path":"docs.md"}
+executed  read_file {"path":"docs.md"}
+executed  model: Now I'll write the release notes.
+```
+
+```console
+$ durable -db approval.db approve demo w1
+Sent.
+$ durable -db approval.db runs show demo
+...
+SEQ  KIND   NAME                CLAIM  LAST CLAIM  AFTER    RESULT
+1    step   model               1      replayed    2ms      {"message":{"role":"assistant",...
+2    step   tool:read_file:r1   1      replayed    1.004s   {"call_id":"r1","content":"notes from api.md",...
+3    step   tool:read_file:r2   1      replayed    2.002s   {"call_id":"r2","content":"notes from cli.md",...
+4    step   tool:read_file:r3   2      replayed    10.692s  {"call_id":"r3","content":"notes from docs.md",...
+5    step   model               2      replayed    10.696s  {"message":{"role":"assistant",...
+6    await  approve:w1          3      executed    13.328s  {"approved":true}
+7    step   tool:write_file:w1  3      executed    13.328s  {"call_id":"w1","content":"wrote RELEASE.md",...
+8    step   model               3      executed    13.329s  {"message":{"role":"assistant",...
+```
+
+Each start or wake-up is a new claim. `CLAIM` is the one in which a step ran, and none ran twice.
 
 ## What it guarantees
 
@@ -14,6 +42,10 @@ It is a library, not a server. You write a function as a sequence of steps, and 
 - **One worker writes at a time.** Each claim on a run gets a new epoch, and every write checks it. A worker that lost the run can't change it, though the step it was in may still finish its outside effects.
 
 ## Example
+
+```bash
+go get github.com/syedshariq-a/durable
+```
 
 ```go
 package main
@@ -66,6 +98,8 @@ func main() {
 	fmt.Println(out)
 }
 ```
+
+The [examples](examples) folder has this one in full, and the agent from above.
 
 ## Many workers
 
@@ -161,6 +195,7 @@ If the call is rejected, the tool doesn't run, and the model gets the reason as 
 ## Command line
 
 ```bash
+durable -db runs.db runs ls
 durable -db runs.db runs show run-1            # what it has done, and what it waits for
 durable -db runs.db approve run-1 call_7       # or: reject run-1 call_7 "not on a Friday"
 durable -db runs.db signal run-1 confirmed '{"Item": "kettle"}'
@@ -184,14 +219,27 @@ A replay runs your function again, so it has to make the same calls in the same 
 
 Results go through `encoding/json`, so a step's result type has to survive that. Changing a workflow's steps while it has unfinished runs makes those runs fail with a `NonDeterminismError`.
 
-## What works today
+## Numbers
 
-- [x] `Step` with retries, timeouts and input checks; `Now`; replay; non-determinism detection; SQLite store; crash tests
-- [x] Parallel steps, the agent driver and `durable runs show`
-- [x] Many workers with leases, code versions, and a Postgres store
-- [x] `Sleep`, waiting for signals, approvals and cancellation
-- [x] Snapshots, large outputs and idempotency keys for steps
-- [ ] More of the command line tool, and benchmarks
+**Crashes:** `make torture` put 10,000 agent runs through 25,556 `SIGKILL`s and 18,368 crashes at chosen points in the code, with seed 14379123023772743771. Every run ended with the result of an uninterrupted one, and no journaled call was made again. This was on SQLite.
+
+**Speed:** `make bench`, on an Apple M2 Pro:
+
+| | SQLite | Postgres 17 |
+| --- | --- | --- |
+| What a step costs on top of its work | 0.06 ms | 1.3 ms |
+| Replaying 10,000 steps | 12 ms | 14 ms |
+| The same with a snapshot every 100 steps | 0.2 ms | 1.5 ms |
+
+Postgres ran in a container inside a virtual machine on the same computer. Writes to SQLite are this fast because macOS doesn't wait for the drive to empty its cache on an ordinary sync. Expect a step to take as long as a real sync to disk on Linux.
+
+## Limits
+
+- An idle worker asks the database for work every 50 ms.
+- Old runs are never deleted.
+- The database layout can still change before 1.0, without a migration.
+
+[DESIGN.md](docs/DESIGN.md#limits-for-now) has the full list, and a [comparison with Temporal, Restate and DBOS](docs/DESIGN.md#what-it-borrows-and-what-it-leaves-out).
 
 ## Working on it
 
@@ -200,6 +248,7 @@ You need [Go](https://go.dev/) 1.26 or newer, [golangci-lint](https://golangci-l
 ```bash
 make setup
 make lint test
+make torture bench   # slow: about 5 minutes and 1 minute
 ```
 
 The crash tests build a worker with named crash points, let it exit with status 137 at one of them, start it again, and count which steps ran. A torture test then kills 200 agent runs at random, by `SIGKILL` and at crash points, until each one completes. It checks that each result matches an uninterrupted run and that no journaled call was made again. `make torture` does it 10,000 times.

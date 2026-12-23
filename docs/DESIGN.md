@@ -1,6 +1,22 @@
 # Design
 
-How durable works, and the choices behind it. It covers what is built so far.
+How durable works, and the choices behind it.
+
+## What it borrows, and what it leaves out
+
+| | [Temporal](https://docs.temporal.io/encyclopedia/event-history/event-history-go) | [Restate](https://docs.restate.dev/concepts/durable_execution) | [DBOS](https://docs.dbos.dev/architecture) | durable |
+| --- | --- | --- | --- | --- |
+| Runs as | A server and your workers | A server in front of your services | A library and Postgres | A library and SQLite or Postgres |
+| Saves | A history of events, from the commands of the workflow | One journal entry per action | One row per step | One journal entry per call |
+| Changed code | Fails as non-deterministic; has versioning | Runs stay with their deployment | Runs stay with their version | Fails as non-deterministic; runs stay with their version |
+
+- **From Temporal:** the workflow is replayed from the top and compared with what it did before, and time comes from the journal.
+- **From Restate:** a journal with one entry per call, epochs that shut out an old worker, and a stable idempotency key.
+- **From DBOS:** a library with an SQL database instead of a server to operate.
+
+It leaves out what those systems need for large installations: a server that pushes work to workers, child workflows, schedules, changing a workflow while it runs, a web interface, and deleting old runs. If you need those, use one of them.
+
+None of them, and not durable either, can make an outside effect happen exactly once by itself. If a process dies between the effect and the record of it, nobody can tell whether it happened. A step then runs again, so the other side has to recognize the repeat, by the idempotency key.
 
 ## The journal
 
@@ -169,4 +185,6 @@ A property test makes up workflows out of steps, failing steps, batches, sleeps 
 - **A step that ignores its context can't be stopped.** Go has no way to end a goroutine from outside.
 - **Attempts are counted in memory.** A crash during a step's retries starts the count again.
 - **Nothing is ever deleted**: no old runs, no unused blobs.
+- **A new version of the database layout needs a new database.** There are no migrations before 1.0.
+- **A hung step holds its run** for as long as its worker lives, since the lease is renewed. Give steps a timeout.
 - **Go 1.26 is the minimum**, because the SQLite driver needs it.

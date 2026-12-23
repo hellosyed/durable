@@ -4,6 +4,8 @@ Notable changes are listed here, in the style of [Keep a Changelog](https://keep
 
 ## [Unreleased]
 
+## [0.1.0] - 2026-12-23
+
 ### Added
 
 - Workflows with journaled steps, retries, timeouts and input checks, a journaled clock, and replay after a crash.
@@ -17,6 +19,10 @@ Notable changes are listed here, in the style of [Keep a Changelog](https://keep
 - Approval of tool calls in `agentrun`.
 - `durable signal`, `approve`, `reject` and `cancel`.
 - `Snapshot` and `LatestSnapshot`, blobs for large outputs, and `IdempotencyKey`.
-- `durable runs show`, which prints a run's journal.
+- `durable runs ls`, and `runs show`, which prints a run's journal and marks what was replayed.
+- Examples and benchmarks.
 - A torture test that puts agent runs through random crashes.
 - Failpoints, and tests that crash a real process at each of them.
+
+[Unreleased]: https://github.com/syedshariq-a/durable/compare/v0.1.0...HEAD
+[0.1.0]: https://github.com/syedshariq-a/durable/releases/tag/v0.1.0
