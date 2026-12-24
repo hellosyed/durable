@@ -3,8 +3,8 @@ package agentrun
 import (
 	"sync"
 
-	"github.com/syedshariq-a/harness/agent"
-	"github.com/syedshariq-a/harness/provider"
+	"github.com/hellosyed/harness/agent"
+	"github.com/hellosyed/harness/provider"
 )
 
 // events passes the events of one run to the observer, one at a time. A nil

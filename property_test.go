@@ -13,8 +13,8 @@ import (
 
 	"pgregory.net/rapid"
 
-	"github.com/syedshariq-a/durable/store"
-	"github.com/syedshariq-a/durable/store/sqlite"
+	"github.com/hellosyed/durable/store"
+	"github.com/hellosyed/durable/store/sqlite"
 )
 
 // An op is one part of a random workflow.

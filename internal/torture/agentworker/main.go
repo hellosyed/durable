@@ -10,10 +10,10 @@ import (
 	"os"
 	"time"
 
-	"github.com/syedshariq-a/durable"
-	"github.com/syedshariq-a/durable/agentrun"
-	"github.com/syedshariq-a/durable/internal/torture"
-	"github.com/syedshariq-a/durable/store/sqlite"
+	"github.com/hellosyed/durable"
+	"github.com/hellosyed/durable/agentrun"
+	"github.com/hellosyed/durable/internal/torture"
+	"github.com/hellosyed/durable/store/sqlite"
 )
 
 func main() {

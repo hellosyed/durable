@@ -7,8 +7,8 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/syedshariq-a/durable/failpoint"
-	"github.com/syedshariq-a/durable/internal/crashtest"
+	"github.com/hellosyed/durable/failpoint"
+	"github.com/hellosyed/durable/internal/crashtest"
 )
 
 var crashworker = crashtest.NewWorker("./internal/crashworker")

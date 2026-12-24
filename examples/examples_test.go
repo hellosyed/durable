@@ -7,11 +7,11 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/syedshariq-a/durable"
-	"github.com/syedshariq-a/durable/agentrun"
-	"github.com/syedshariq-a/durable/failpoint"
-	"github.com/syedshariq-a/durable/internal/crashtest"
-	"github.com/syedshariq-a/durable/store/sqlite"
+	"github.com/hellosyed/durable"
+	"github.com/hellosyed/durable/agentrun"
+	"github.com/hellosyed/durable/failpoint"
+	"github.com/hellosyed/durable/internal/crashtest"
+	"github.com/hellosyed/durable/store/sqlite"
 )
 
 func crashAndResume(t *testing.T, pkg, fp string, between func(db string), args ...string) (first, second string) {

@@ -14,9 +14,9 @@ import (
 	"testing"
 	"time"
 
-	"github.com/syedshariq-a/durable"
-	"github.com/syedshariq-a/durable/store"
-	"github.com/syedshariq-a/durable/store/sqlite"
+	"github.com/hellosyed/durable"
+	"github.com/hellosyed/durable/store"
+	"github.com/hellosyed/durable/store/sqlite"
 )
 
 var once = durable.WithRetry(durable.RetryPolicy{MaxAttempts: 1})

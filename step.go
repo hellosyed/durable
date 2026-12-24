@@ -8,8 +8,8 @@ import (
 	"fmt"
 	"time"
 
-	"github.com/syedshariq-a/durable/failpoint"
-	"github.com/syedshariq-a/durable/store"
+	"github.com/hellosyed/durable/failpoint"
+	"github.com/hellosyed/durable/store"
 )
 
 // RetryPolicy says how often to try a step and how long to wait in between. The

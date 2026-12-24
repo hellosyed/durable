@@ -7,9 +7,9 @@ import (
 
 	"github.com/jackc/pgx/v5"
 
-	"github.com/syedshariq-a/durable/internal/pgtest"
-	"github.com/syedshariq-a/durable/store"
-	"github.com/syedshariq-a/durable/store/postgres"
+	"github.com/hellosyed/durable/internal/pgtest"
+	"github.com/hellosyed/durable/store"
+	"github.com/hellosyed/durable/store/postgres"
 )
 
 // Workers that start together all try to create the tables.

@@ -13,8 +13,8 @@ import (
 	"os"
 	"time"
 
-	"github.com/syedshariq-a/durable"
-	"github.com/syedshariq-a/durable/store/sqlite"
+	"github.com/hellosyed/durable"
+	"github.com/hellosyed/durable/store/sqlite"
 )
 
 const runID = "r1"

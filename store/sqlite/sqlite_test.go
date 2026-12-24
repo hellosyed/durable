@@ -5,8 +5,8 @@ import (
 	"path/filepath"
 	"testing"
 
-	"github.com/syedshariq-a/durable/store"
-	"github.com/syedshariq-a/durable/store/sqlite"
+	"github.com/hellosyed/durable/store"
+	"github.com/hellosyed/durable/store/sqlite"
 )
 
 // What every store has to do is tested in store/conformance.

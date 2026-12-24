@@ -5,9 +5,9 @@ import (
 	"fmt"
 	"strings"
 
-	"github.com/syedshariq-a/harness/provider"
+	"github.com/hellosyed/harness/provider"
 
-	"github.com/syedshariq-a/durable"
+	"github.com/hellosyed/durable"
 )
 
 // approval is the payload of the signal that decides about a tool call.

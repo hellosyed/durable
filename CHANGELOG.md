@@ -14,7 +14,7 @@ Notable changes are listed here, in the style of [Keep a Changelog](https://keep
 - Lease renewal, so many workers can share a store.
 - `WithCodeVersion` and `WithCompatibleVersions`, which keep a run with workers whose code fits it.
 - `durable.Go`, which runs steps at the same time and re-runs only the unfinished ones after a crash.
-- `agentrun`, which runs the [harness](https://github.com/syedshariq-a/harness) agent loop durably.
+- `agentrun`, which runs the [harness](https://github.com/hellosyed/harness) agent loop durably.
 - `Sleep`, `Await`, `Signal` and `Cancel`. A waiting run needs no worker.
 - Approval of tool calls in `agentrun`.
 - `durable signal`, `approve`, `reject` and `cancel`.
@@ -24,5 +24,5 @@ Notable changes are listed here, in the style of [Keep a Changelog](https://keep
 - A torture test that puts agent runs through random crashes.
 - Failpoints, and tests that crash a real process at each of them.
 
-[Unreleased]: https://github.com/syedshariq-a/durable/compare/v0.1.0...HEAD
-[0.1.0]: https://github.com/syedshariq-a/durable/releases/tag/v0.1.0
+[Unreleased]: https://github.com/hellosyed/durable/compare/v0.1.0...HEAD
+[0.1.0]: https://github.com/hellosyed/durable/releases/tag/v0.1.0

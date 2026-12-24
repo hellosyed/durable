@@ -9,7 +9,7 @@ import (
 	"time"
 	"unicode/utf8"
 
-	"github.com/syedshariq-a/durable/store"
+	"github.com/hellosyed/durable/store"
 )
 
 // errCancel means the run was cancelled while this worker had it. It is not

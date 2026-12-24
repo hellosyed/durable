@@ -2,7 +2,7 @@
 .PHONY: help setup lint fmt test torture bench vuln
 
 # Fetch the author's modules from GitHub itself, not through the public proxy.
-export GOPRIVATE ?= github.com/syedshariq-a/*
+export GOPRIVATE ?= github.com/hellosyed/*
 
 # testcontainers looks for Docker's socket in fewer places than Docker itself, and
 # skips the Postgres tests if it finds none. This points it at the socket in use.

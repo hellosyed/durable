@@ -12,7 +12,7 @@ import (
 	"sync"
 	"time"
 
-	"github.com/syedshariq-a/durable/failpoint"
+	"github.com/hellosyed/durable/failpoint"
 )
 
 // Worker is a main package that is built when it is first run. It is built with

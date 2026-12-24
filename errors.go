@@ -5,7 +5,7 @@ import (
 	"errors"
 	"fmt"
 
-	"github.com/syedshariq-a/durable/store"
+	"github.com/hellosyed/durable/store"
 )
 
 var (

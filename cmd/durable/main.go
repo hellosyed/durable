@@ -17,11 +17,11 @@ import (
 	"time"
 	"unicode"
 
-	"github.com/syedshariq-a/durable"
-	"github.com/syedshariq-a/durable/agentrun"
-	"github.com/syedshariq-a/durable/store"
-	"github.com/syedshariq-a/durable/store/postgres"
-	"github.com/syedshariq-a/durable/store/sqlite"
+	"github.com/hellosyed/durable"
+	"github.com/hellosyed/durable/agentrun"
+	"github.com/hellosyed/durable/store"
+	"github.com/hellosyed/durable/store/postgres"
+	"github.com/hellosyed/durable/store/sqlite"
 )
 
 const usage = `Usage: durable [-db file|url] <command>

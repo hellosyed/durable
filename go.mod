@@ -1,10 +1,10 @@
-module github.com/syedshariq-a/durable
+module github.com/hellosyed/durable
 
 go 1.26.0
 
 require (
+	github.com/hellosyed/harness v0.0.0-20261224132549-8441b2b7cf29
 	github.com/jackc/pgx/v5 v5.13.0
-	github.com/syedshariq-a/harness v0.0.0-20261222202328-1f79e9f51d54
 	github.com/testcontainers/testcontainers-go v0.45.0
 	github.com/testcontainers/testcontainers-go/modules/postgres v0.45.0
 	modernc.org/sqlite v1.64.0

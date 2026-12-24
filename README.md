@@ -59,7 +59,7 @@ Each start or wake-up is a new claim, and `CLAIM` is the one in which a step fin
 ## Example
 
 ```bash
-go get github.com/syedshariq-a/durable
+go get github.com/hellosyed/durable
 ```
 
 ```go
@@ -70,8 +70,8 @@ import (
 	"fmt"
 	"log"
 
-	"github.com/syedshariq-a/durable"
-	"github.com/syedshariq-a/durable/store/sqlite"
+	"github.com/hellosyed/durable"
+	"github.com/hellosyed/durable/store/sqlite"
 )
 
 type Order struct{ Item string }
@@ -178,7 +178,7 @@ Outputs over 64 KB go to a table of their own, so the journal stays small.
 
 ## Durable agents
 
-The `agentrun` package runs the agent loop of [harness](https://github.com/syedshariq-a/harness). Each model call and each tool call is a step, so a long run survives a crash without paying for its finished model calls again:
+The `agentrun` package runs the agent loop of [harness](https://github.com/hellosyed/harness). Each model call and each tool call is a step, so a long run survives a crash without paying for its finished model calls again:
 
 ```go
 durable.Register(engine, "agent", agentrun.Workflow(agentrun.Deps{

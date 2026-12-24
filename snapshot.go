@@ -6,7 +6,7 @@ import (
 	"errors"
 	"fmt"
 
-	"github.com/syedshariq-a/durable/store"
+	"github.com/hellosyed/durable/store"
 )
 
 // maxInline is the most bytes an output may have to be kept in the journal

@@ -9,8 +9,8 @@ import (
 	"testing"
 	"time"
 
-	"github.com/syedshariq-a/durable"
-	"github.com/syedshariq-a/durable/store"
+	"github.com/hellosyed/durable"
+	"github.com/hellosyed/durable/store"
 )
 
 // readingStore notes the seqs of the entries that are read from it.

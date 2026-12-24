@@ -43,4 +43,4 @@ formatters:
   settings:
     goimports:
       local-prefixes:
-        - github.com/syedshariq-a/durable
+        - github.com/hellosyed/durable

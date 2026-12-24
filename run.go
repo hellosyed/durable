@@ -11,8 +11,8 @@ import (
 	"sync"
 	"time"
 
-	"github.com/syedshariq-a/durable/failpoint"
-	"github.com/syedshariq-a/durable/store"
+	"github.com/hellosyed/durable/failpoint"
+	"github.com/hellosyed/durable/store"
 )
 
 var (

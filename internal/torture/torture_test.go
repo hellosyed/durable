@@ -18,14 +18,14 @@ import (
 	"testing"
 	"time"
 
-	"github.com/syedshariq-a/harness/agent"
+	"github.com/hellosyed/harness/agent"
 
-	"github.com/syedshariq-a/durable/agentrun"
-	"github.com/syedshariq-a/durable/failpoint"
-	"github.com/syedshariq-a/durable/internal/crashtest"
-	"github.com/syedshariq-a/durable/internal/torture"
-	"github.com/syedshariq-a/durable/store"
-	"github.com/syedshariq-a/durable/store/sqlite"
+	"github.com/hellosyed/durable/agentrun"
+	"github.com/hellosyed/durable/failpoint"
+	"github.com/hellosyed/durable/internal/crashtest"
+	"github.com/hellosyed/durable/internal/torture"
+	"github.com/hellosyed/durable/store"
+	"github.com/hellosyed/durable/store/sqlite"
 )
 
 var (

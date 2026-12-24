@@ -15,16 +15,16 @@ import (
 	"testing"
 	"time"
 
-	"github.com/syedshariq-a/harness/agent"
-	"github.com/syedshariq-a/harness/agent/core"
-	"github.com/syedshariq-a/harness/provider"
-	"github.com/syedshariq-a/harness/provider/fake"
-	"github.com/syedshariq-a/harness/retry"
-	"github.com/syedshariq-a/harness/tool"
+	"github.com/hellosyed/harness/agent"
+	"github.com/hellosyed/harness/agent/core"
+	"github.com/hellosyed/harness/provider"
+	"github.com/hellosyed/harness/provider/fake"
+	"github.com/hellosyed/harness/retry"
+	"github.com/hellosyed/harness/tool"
 
-	"github.com/syedshariq-a/durable"
-	"github.com/syedshariq-a/durable/agentrun"
-	"github.com/syedshariq-a/durable/store/sqlite"
+	"github.com/hellosyed/durable"
+	"github.com/hellosyed/durable/agentrun"
+	"github.com/hellosyed/durable/store/sqlite"
 )
 
 const prompt = "do it"

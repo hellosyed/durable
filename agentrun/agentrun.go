@@ -20,13 +20,13 @@ import (
 	"slices"
 	"strings"
 
-	"github.com/syedshariq-a/harness/agent"
-	"github.com/syedshariq-a/harness/agent/core"
-	"github.com/syedshariq-a/harness/provider"
-	"github.com/syedshariq-a/harness/retry"
-	"github.com/syedshariq-a/harness/tool"
+	"github.com/hellosyed/harness/agent"
+	"github.com/hellosyed/harness/agent/core"
+	"github.com/hellosyed/harness/provider"
+	"github.com/hellosyed/harness/retry"
+	"github.com/hellosyed/harness/tool"
 
-	"github.com/syedshariq-a/durable"
+	"github.com/hellosyed/durable"
 )
 
 // Deps is what a run needs that can't be journaled. Every worker that may pick

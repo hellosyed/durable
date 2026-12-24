@@ -12,7 +12,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/syedshariq-a/durable/store"
+	"github.com/hellosyed/durable/store"
 )
 
 // Open returns a new, empty store that measures leases with the given clock and

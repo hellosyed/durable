@@ -10,11 +10,11 @@ import (
 	"testing"
 	"time"
 
-	"github.com/syedshariq-a/durable"
-	"github.com/syedshariq-a/durable/internal/pgtest"
-	"github.com/syedshariq-a/durable/store"
-	"github.com/syedshariq-a/durable/store/postgres"
-	"github.com/syedshariq-a/durable/store/sqlite"
+	"github.com/hellosyed/durable"
+	"github.com/hellosyed/durable/internal/pgtest"
+	"github.com/hellosyed/durable/store"
+	"github.com/hellosyed/durable/store/postgres"
+	"github.com/hellosyed/durable/store/sqlite"
 )
 
 // onEachStore runs the test on every kind of store. open connects to the same
