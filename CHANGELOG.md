@@ -4,6 +4,12 @@ Notable changes are listed here, in the style of [Keep a Changelog](https://keep
 
 ## [Unreleased]
 
+## [0.1.1] - 2026-12-24
+
+### Changed
+
+- The module path is now `github.com/hellosyed/durable`. Version 0.1.0 can only be installed under the old one.
+
 ## [0.1.0] - 2026-12-23
 
 ### Added
@@ -24,5 +30,6 @@ Notable changes are listed here, in the style of [Keep a Changelog](https://keep
 - A torture test that puts agent runs through random crashes.
 - Failpoints, and tests that crash a real process at each of them.
 
-[Unreleased]: https://github.com/hellosyed/durable/compare/v0.1.0...HEAD
+[Unreleased]: https://github.com/hellosyed/durable/compare/v0.1.1...HEAD
+[0.1.1]: https://github.com/hellosyed/durable/compare/v0.1.0...v0.1.1
 [0.1.0]: https://github.com/hellosyed/durable/releases/tag/v0.1.0
